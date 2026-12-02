@@ -1,0 +1,27 @@
+node_modules/
+dist/
+build/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+ios/Pods/
+coverage/
+
+# React Native
+apps/mobile/ios/Pods/
+apps/mobile/ios/build/
+apps/mobile/android/.gradle/
+apps/mobile/android/app/build/
+apps/mobile/vendor/
+
+# Firebase. The client configs identify the app rather than authenticate it,
+# but the service account key is a real secret and must never be committed.
+apps/backend/fcm-service-account.json
+
+# Store assets. The images are worth keeping — they are what the listings show
+# and reproducing them means rebuilding, reinstalling and re-shooting. The
+# bundle is not: it is a build output, 23 MB, and reproducible from the tag.
+store-assets/**/*.aab
+store-assets/**/*.apk

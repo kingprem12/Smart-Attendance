@@ -1,0 +1,71 @@
+# Resolve react_native_pods.rb with node to allow for hoisting
+# react-native-permissions compiles only the handlers listed here. Without this
+# block none are linked, and any permission check fails at runtime with
+# "No permission handler detected" rather than a missing-permission error.
+require_relative '../node_modules/react-native-permissions/scripts/setup'
+
+# react-native-firebase defaults to Swift Package Manager, which needs dynamic
+# linkage. This project uses static frameworks like the rest of the React
+# Native pods, so Firebase comes through CocoaPods instead. Without this,
+# `pod install` refuses outright.
+$RNFirebaseDisableSPM = true
+
+# Firebase's Swift pods import GoogleUtilities, which ships no module map. As
+# static libraries that fails to compile, so the headers are made modular for
+# the whole project — the alternative is naming each transitive dependency by
+# hand and revisiting the list on every Firebase upgrade.
+$RNFirebaseAsStaticFramework = true
+
+require Pod::Executable.execute_command('node', ['-p',
+  'require.resolve(
+    "react-native/scripts/react_native_pods.rb",
+    {paths: [process.argv[1]]},
+  )', __dir__]).strip
+
+platform :ios, min_ios_version_supported
+
+setup_permissions([
+  'LocationWhenInUse',
+])
+prepare_react_native_project!
+
+linkage = ENV['USE_FRAMEWORKS']
+if linkage != nil
+  Pod::UI.puts "Configuring Pod with #{linkage}ally linked Frameworks".green
+  use_frameworks! :linkage => linkage.to_sym
+end
+
+target 'DendoPeople' do
+  use_modular_headers!
+  config = use_native_modules!
+
+  use_react_native!(
+    :path => config[:reactNativePath],
+    # An absolute path to your application root.
+    :app_path => "#{Pod::Config.instance.installation_root}/.."
+  )
+
+  post_install do |installer|
+    react_native_post_install(
+      installer,
+      config[:reactNativePath],
+      :mac_catalyst_enabled => false,
+      # :ccache_enabled => true
+    )
+
+    # Several pods still declare deployment targets from the iOS 9–13 era.
+    # Xcode 26 warned about those; Xcode 27 refuses to build them, so an
+    # archive that worked in September stopped working on a machine that had
+    # done nothing but update Xcode. Raise anything below the app's own
+    # minimum to match it — a pod cannot meaningfully target lower than the
+    # app that embeds it.
+    installer.pods_project.targets.each do |target|
+      target.build_configurations.each do |config|
+        current = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
+        if current.nil? || current.to_f < min_ios_version_supported.to_f
+          config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = min_ios_version_supported
+        end
+      end
+    end
+  end
+end

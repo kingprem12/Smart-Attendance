@@ -1,0 +1,46 @@
+# Local development only. No AWS/RDS/S3/Firebase is provisioned at this stage.
+#
+# Container names are intentionally left to Compose (project-prefixed) rather
+# than pinned: another DENDO stack on this machine already uses the fixed names,
+# and pinning would make the two projects fight over them.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: dendo
+      POSTGRES_PASSWORD: dendo
+      POSTGRES_DB: dendo_dev
+    ports:
+      # Host port deliberately not 5432: another local stack uses that.
+      - "5433:5432"
+    volumes:
+      - dendo-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dendo -d dendo_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # S3 stand-in for local development. Same S3 API, so the storage client
+  # needs an endpoint change and nothing else when moving to AWS later.
+  minio:
+    # quay.io, not Docker Hub: minio/minio there stopped serving anonymous
+    # pulls and now answers "pull access denied ... may require docker login",
+    # which failed CI on a step that had not changed. quay.io is MinIO's own
+    # public registry and needs no credentials.
+    image: quay.io/minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: dendo
+      MINIO_ROOT_PASSWORD: dendo-local-dev
+    ports:
+      - "9010:9000"
+      - "9011:9001"
+    volumes:
+      - dendo-minio:/data
+
+volumes:
+  dendo-pgdata:
+  dendo-minio:

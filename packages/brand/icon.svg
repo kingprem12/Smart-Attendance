@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Dendo People">
+  <title>Dendo People</title>
+  <!--
+    Square app-icon form. The mark is inset rather than filling the canvas:
+    Android crops to a circle and iOS to a squircle, so anything near the edge
+    is lost.
+  -->
+  <defs>
+    <linearGradient id="iShoulderL" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#2f6fbe"/><stop offset="1" stop-color="#3f86c4"/>
+    </linearGradient>
+    <linearGradient id="iShoulderR" x1="1" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#3b7fb0"/><stop offset="1" stop-color="#5aa9c2"/>
+    </linearGradient>
+    <linearGradient id="iShade" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#2a5fa4"/><stop offset="1" stop-color="#4285a2"/>
+    </linearGradient>
+    <linearGradient id="iLit" x1="0.5" y1="1" x2="0.5" y2="0">
+      <stop offset="0" stop-color="#5fb79b"/><stop offset="1" stop-color="#9ad3ac"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" fill="#f4f7fb"/>
+
+  <g transform="translate(56 61) scale(3.05)">
+    <path d="M41 59 L74 111 L1 111 Z" fill="url(#iShoulderL)"/>
+    <path d="M94 59 L128 111 L56 111 Z" fill="url(#iShoulderR)"/>
+    <path d="M66 15 L70 111 L20 111 Z" fill="url(#iShade)"/>
+    <path d="M66 15 L112 111 L70 111 Z" fill="url(#iLit)"/>
+    <path d="M70 111 L20 111 L44 76 Z" fill="#1f4a86" opacity="0.85"/>
+    <path d="M70 111 L112 111 L90 78 Z" fill="#2a5fa4" opacity="0.55"/>
+    <rect x="65" y="0" width="1.8" height="17" rx="0.9" fill="#b9c4dc"/>
+    <path d="M66.8 1 L88 6.5 L66.8 12.5 Z" fill="#3b68b3"/>
+  </g>
+</svg>

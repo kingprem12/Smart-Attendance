@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  For builds distributed through TestFlight or the App Store.
+
+	  Apple runs two separate push services, and the entitlement decides which
+	  one a device token belongs to. A build shipped with "development" gets
+	  sandbox tokens, which the production push service will not deliver to —
+	  notifications would silently stop working for every real user.
+
+	  This is NOT used by local device builds: those sign with a development
+	  profile, which cannot carry a production push entitlement. Point the
+	  target's Release configuration at this file when archiving for
+	  distribution.
+	-->
+	<key>aps-environment</key>
+	<string>production</string>
+</dict>
+</plist>

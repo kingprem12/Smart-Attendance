@@ -1,0 +1,260 @@
+name: CI
+
+on:
+  push:
+    # `test` is the working branch: everything lands there first and is
+    # promoted to `main` once green. CI must therefore run on `test`, or the
+    # promotion would be the first time anything was verified.
+    branches: [main, test]
+  pull_request:
+    branches: [main, test]
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-latest
+
+    services:
+      # The suite is integration-heavy by design — it exercises transactions,
+      # constraints, and scoped queries — so it needs a real Postgres. Constraint
+      # behaviour is precisely what a mocked database would fail to catch.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: dendo
+          POSTGRES_PASSWORD: dendo
+          POSTGRES_DB: dendo_test
+        ports: ['5433:5432']
+        options: >-
+          --health-cmd "pg_isready -U dendo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://dendo:dendo@localhost:5433/dendo_test?schema=public
+      TEST_DATABASE_URL: postgresql://dendo:dendo@localhost:5433/dendo_test?schema=public
+      TEST_ADMIN_DATABASE_URL: postgresql://dendo:dendo@localhost:5433/postgres
+      JWT_ACCESS_SECRET: ci-access-secret
+      JWT_REFRESH_SECRET: ci-refresh-secret
+      STORAGE_ENDPOINT: http://localhost:9010
+      STORAGE_BUCKET: dendo-ci
+      STORAGE_ACCESS_KEY: dendo
+      STORAGE_SECRET_KEY: dendo-local-dev
+
+    defaults:
+      run:
+        working-directory: apps/backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # S3Mock, not MinIO (changed 2026-10-15). MinIO's image went behind
+      # authentication on every registry — Docker Hub first, then quay.io,
+      # which answers "unauthorized: access to the requested resource is not
+      # authorized". Nothing in this repository changed; the image stopped
+      # being pullable, and the job died at setup before a single test ran.
+      #
+      # S3Mock is purpose-built for exercising the AWS SDK and serves
+      # everything the app asks of storage: HeadBucket, CreateBucket, Put,
+      # Get and DeleteObject, and presigned GET downloads. The full backend
+      # suite was run against it locally before this was committed.
+      #
+      # Pinned, not `latest`: `latest` is how this broke twice.
+      - name: Start object storage
+        working-directory: .
+        run: |
+          docker run -d --name s3mock -p 9010:9090 adobe/s3mock:3.12.0
+          for i in $(seq 1 30); do
+            if curl -sf -o /dev/null http://localhost:9010/; then
+              echo "object storage ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "object storage failed to become ready"; docker logs s3mock; exit 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: apps/backend/package-lock.json
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npm run typecheck
+      - run: npm test
+
+  admin:
+    name: Admin panel
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/admin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: apps/admin/package-lock.json
+      - run: npm ci
+      # `npm run build` runs tsc then vite build, so a type error fails here
+      # rather than reaching a browser.
+      - run: npm run build
+      - run: npm test
+
+  # The mobile app was missing from CI entirely, so a type error or a broken
+  # test could reach main behind a green tick. This does not build the native
+  # apps — that needs macOS and Android SDK runners — but it does catch
+  # everything above the native layer, which is where the app's logic lives.
+  mobile:
+    name: Mobile app
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: apps/mobile/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+
+  contract:
+    name: API contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      # The spec is the contract two client apps will be built against, so it is
+      # checked on every push rather than trusted to stay current.
+      - name: Lint OpenAPI
+        run: npx --yes @redocly/cli@latest lint docs/openapi.yaml
+
+      - name: Spec matches implemented routes
+        run: node scripts/check-api-parity.mjs
+
+      # Catches a feature built in the backend but never surfaced in the UI.
+      - name: Every admin-facing endpoint is reachable from the panel
+        run: node scripts/check-panel-coverage.mjs
+
+      # Permission requests and work-from-home each shipped with a working API
+      # slice and no screen. Nothing failed; they were simply unreachable.
+      - name: Every employee endpoint is reachable from the app
+        run: node scripts/check-mobile-coverage.mjs
+
+      # Two of the four screens with a back control shipped with the old text
+      # link, because the conversion searched for a string only two of them
+      # used. Each screen's suite asserts its content, not its chrome.
+      - name: Every screen that navigates back uses BackButton
+        run: node scripts/check-back-controls.mjs
+
+  database:
+    name: Migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: dendo
+          POSTGRES_PASSWORD: dendo
+          POSTGRES_DB: dendo_migrate
+        ports: ['5433:5432']
+        options: >-
+          --health-cmd "pg_isready -U dendo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://dendo:dendo@localhost:5433/dendo_migrate?schema=public
+      # Prisma RESETS the shadow database, so it must never be the one holding
+      # the migrations under test.
+      SHADOW_DATABASE_URL: postgresql://dendo:dendo@localhost:5433/dendo_shadow?schema=public
+    defaults:
+      run:
+        working-directory: apps/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: apps/backend/package-lock.json
+      - run: npm ci
+
+      - name: Create shadow database
+        working-directory: .
+        run: |
+          docker run --rm --network host postgres:16-alpine \
+            psql "postgresql://dendo:dendo@localhost:5433/postgres" \
+            -c "CREATE DATABASE dendo_shadow;"
+
+      # Applies migrations to an empty database, catching one that only works
+      # because a developer's database already had the change.
+      - name: Migrations apply from scratch
+        run: npx prisma migrate deploy
+
+      # Fails if schema.prisma was edited without a matching migration.
+      - name: Schema matches migrations
+        run: >-
+          npx prisma migrate diff
+          --from-migrations prisma/migrations
+          --to-schema-datamodel prisma/schema.prisma
+          --shadow-database-url "$SHADOW_DATABASE_URL"
+          --exit-code
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Builds the production image on every push. A Dockerfile that is only
+      # exercised at release time breaks at release time — which is the worst
+      # moment to discover it.
+      - uses: docker/setup-buildx-action@v3
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: apps/backend
+          file: apps/backend/Dockerfile
+          push: false
+          load: true
+          tags: dendo-backend:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Proves the image boots and serves, not merely that it compiled.
+      #
+      # The values below are production-shaped on purpose: the image runs with
+      # NODE_ENV=production, where the environment schema refuses a short JWT
+      # secret, a storage default left at its development value, a localhost
+      # storage endpoint, or an empty CORS list. A smoke test that passed with
+      # placeholders would prove the image boots in a configuration no
+      # deployment is allowed to use.
+      - name: Image starts and answers
+        run: |
+          docker run -d --name api -p 4000:4000 \
+            -e DATABASE_URL="postgresql://unused:unused@127.0.0.1:5432/unused" \
+            -e JWT_ACCESS_SECRET="ci-access-secret-that-is-long-enough-32" \
+            -e JWT_REFRESH_SECRET="ci-refresh-secret-that-is-long-enough-32" \
+            -e STORAGE_ENDPOINT="https://s3.ap-south-1.amazonaws.com" \
+            -e STORAGE_BUCKET="dendo-ci-smoke" \
+            -e STORAGE_ACCESS_KEY="ci-access-key" \
+            -e STORAGE_SECRET_KEY="ci-secret-key" \
+            -e CORS_ORIGINS="https://people.dendo.example" \
+            dendo-backend:ci
+          for i in $(seq 1 20); do
+            if curl -sf http://localhost:4000/api/v1/health; then
+              echo "\nimage healthy"; docker rm -f api; exit 0
+            fi
+            sleep 2
+          done
+          echo "image did not become healthy"; docker logs api; docker rm -f api; exit 1

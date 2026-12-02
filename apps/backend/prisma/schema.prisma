@@ -1,0 +1,2020 @@
+// DENDO PEOPLE — Prisma schema
+// Status: DRAFT FOR REVIEW. Do not run `prisma migrate` against any shared
+// database until this file and docs/openapi.yaml are approved.
+//
+// Design rules enforced throughout (PRD §98, §106):
+//   1. Current configuration NEVER rewrites history. Anything that can change
+//      over time (department, shift, office location) is either temporal
+//      (effectiveFrom/effectiveTo rows) or snapshotted onto the record it
+//      affected at the time it affected it.
+//   2. Balances are derived from an append-only ledger, never from a mutable
+//      counter column (PRD §54: unused CL must not be incorrectly reset).
+//   3. Termination is a status change. Permanent deletion is a separate,
+//      explicitly destructive operation (PRD §10, §11).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// ENUMS
+// ---------------------------------------------------------------------------
+
+enum AdminRole {
+  SUPER_ADMIN
+  HR_ADMIN
+  DEPARTMENT_ADMIN
+}
+
+enum EmployeeType {
+  EMPLOYEE
+  INTERN
+}
+
+enum EmployeeStatus {
+  ACTIVE
+  /// On hold — a temporary suspension, not a departure (decided 2026-09-21).
+  /// An intern sitting semester exams, an employee away for two months. Login
+  /// is refused and live sessions die, exactly as for TERMINATED, but nothing
+  /// is closed or cancelled: the department assignment stays open and pending
+  /// requests stay pending, because the person is coming back.
+  ///
+  /// Accrual and absence marking both filter on ACTIVE, so a hold pauses the
+  /// monthly Casual Leave credit and stops the register recording absences for
+  /// someone who is not expected in.
+  INACTIVE
+  TERMINATED
+}
+
+enum DepartmentStatus {
+  ACTIVE
+  INACTIVE
+}
+
+/// PRD §37 — decided 2026-08-21. Day outcome only; late/early/forgot are
+/// carried by AttendanceFlag, so a late arrival is PRESENT + LATE_CHECK_IN.
+/// INCOMPLETE = checked in, never checked out (PRD §39/§40: the system must
+/// never synthesise a checkout).
+/// OPEN: the precise rule that makes a day HALF_DAY is not defined in the PRD.
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+  WFH
+  HOLIDAY
+  WEEKLY_OFF
+  HALF_DAY
+  INCOMPLETE
+}
+
+/// PRD §43. Deliberately open-ended — new flag types are additive.
+enum AttendanceFlagType {
+  LATE_CHECK_IN
+  EARLY_CHECK_OUT
+  FORGOT_CHECK_IN
+  FORGOT_BREAK_IN
+  FORGOT_CHECK_OUT
+  EARLY_BREAK_OUT
+  LATE_BREAK_IN
+  EXCESSIVE_BREAK
+  MANUAL_ATTENDANCE_REQUEST
+  ATTENDANCE_CORRECTION_REQUEST
+  /// Checked out from outside the office radius. Check-out is deliberately not
+  /// geofenced — forgetting to check out is an ordinary mistake, and refusing
+  /// the punch leaves a record with no check-out at all, which is worse data
+  /// than a late one from the wrong place. The location is still recorded and
+  /// raised here for HR to judge.
+  CHECK_OUT_OUTSIDE_GEOFENCE
+  /// Checked out from off the office network, when the IP check is on. Flagged
+  /// rather than refused for the same reason as CHECK_OUT_OUTSIDE_GEOFENCE: a
+  /// day with no check-out is worse data than one recorded from the wrong
+  /// network.
+  CHECK_OUT_OFF_OFFICE_NETWORK
+  /// The coordinates themselves look untrustworthy — identical to a previous
+  /// punch to the last decimal, an accuracy no consumer GPS reports, or a jump
+  /// no one could physically have travelled. Detective, not preventive: the
+  /// punch is recorded and HR decides.
+  SUSPICIOUS_LOCATION
+}
+
+enum BreakType {
+  LUNCH
+  DINNER
+}
+
+enum AttendanceRequestType {
+  MANUAL_ATTENDANCE
+  CORRECTION
+}
+
+/// Shared lifecycle for leave / permission / WFH / attendance requests.
+/// CANCELLED is employee-initiated and is the ONLY path to a shorter
+/// reapplication (PRD §61, §64, §65) — requests are never partially edited.
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum LeaveType {
+  CASUAL
+  SICK
+  /// Unpaid leave (decided 2026-08-21). Has no balance and no maximum: it is
+  /// what an employee applies for when their Casual Leave balance cannot cover
+  /// the absence. Never touches the CL ledger — an LOP day is not a CL day.
+  LOSS_OF_PAY
+}
+
+/// Append-only CL ledger entry kinds (PRD §53, §54).
+enum LeaveLedgerEntryType {
+  ACCRUAL
+  CONSUMPTION
+  REVERSAL
+  ADJUSTMENT
+}
+
+/// PRD §70 — decided 2026-08-21.
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  BLOCKED
+  COMPLETED
+}
+
+enum QueryStatus {
+  PENDING
+  IN_REVIEW
+  RESOLVED
+  CLOSED
+}
+
+enum QueryReopenStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// Informational company events ONLY. Whether a date is a working day is
+/// decided by WorkWeekRule + WorkingDayException, never by a calendar event —
+/// two sources of truth for "is this a working day" would eventually disagree,
+/// and attendance depends on the answer.
+enum CalendarEventType {
+  COMPANY_EVENT
+  ANNOUNCEMENT
+}
+
+/// PRD §5 working-week decisions (2026-08-21).
+enum WorkingDayExceptionType {
+  /// A Saturday HR has designated non-working for that month.
+  SATURDAY_OFF
+  /// Public or company holiday.
+  HOLIDAY
+  /// A normally non-working day declared working (e.g. a compensatory Sunday).
+  COMPENSATORY_WORKING_DAY
+}
+
+enum NotificationType {
+  ATTENDANCE_REMINDER
+  FORGOT_CHECKOUT_REMINDER
+  LEAVE_DECISION
+  PERMISSION_DECISION
+  WFH_DECISION
+  ATTENDANCE_REQUEST_DECISION
+  PERFORMANCE_FEEDBACK
+  QUERY_RESPONSE
+  QUERY_REOPEN_DECISION
+  REIMBURSEMENT_DECISION
+  SHIFT_CHANGE
+  GENERAL
+}
+
+enum ActorType {
+  ADMIN
+  EMPLOYEE
+  SYSTEM
+}
+
+enum DevicePlatform {
+  ANDROID
+  IOS
+}
+
+enum BankAccountType {
+  SAVINGS
+  CURRENT
+}
+
+enum FileVisibility {
+  /// Medical certificates, employee documents. Never publicly readable;
+  /// served only via short-lived signed URLs behind authorization (PRD §72).
+  PRIVATE
+  /// Profile images. Still access-controlled, but lower sensitivity.
+  INTERNAL
+  /// The organisation's logo, and nothing else (2026-10-16). Served without a
+  /// token because the sign-in page shows it before anyone has one. Only a
+  /// Super Admin can put a file here, so "public" is a deliberate act rather
+  /// than a property any upload can acquire.
+  PUBLIC
+}
+
+// ---------------------------------------------------------------------------
+// IDENTITY — Admins and Employees are separate auth subjects.
+// The JWT carries { sub, subjectType } so middleware never confuses them.
+// ---------------------------------------------------------------------------
+
+model Admin {
+  id           String    @id @default(uuid()) @db.Uuid
+  name         String
+  /// Unique among NON-REMOVED admins only, enforced by a partial unique index.
+  /// Removal is soft (PRD §95), so a global constraint would keep a departed
+  /// admin's address occupied forever — the same reasoning as D40 for
+  /// employees (OQ-12, decided 2026-08-22).
+  email        String
+  passwordHash String
+  role         AdminRole
+  /// Required when role = DEPARTMENT_ADMIN, null otherwise.
+  /// Enforced in application logic; see docs/TECHNICAL_DESIGN.md.
+  departmentId String?   @db.Uuid
+  isActive     Boolean   @default(true)
+  /// Soft removal. PRD §95: removing an admin revokes access but must NOT
+  /// erase their historical actions, so AuditLog.actorAdminId stays valid.
+  removedAt    DateTime?
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  department          Department?          @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  auditLogs           AuditLog[]
+  leaveDecisions      LeaveRequest[]
+  permissionDecisions PermissionRequest[]
+  wfhDecisions        WfhRequest[]
+  attendanceDecisions AttendanceRequest[]
+  taskReviews         TaskReview[]
+  queryMessages       QueryMessage[]
+  queryAssignments    Query[]              @relation("QueryHandler")
+  reopenDecisions     QueryReopenRequest[]
+  createdEmployees    Employee[]           @relation("EmployeeCreatedBy")
+  bankDetailEdits     BankDetail[]         @relation("BankDetailUpdatedBy")
+  notifications       Notification[]
+
+  @@index([role])
+  @@index([departmentId])
+  @@index([email])
+}
+
+model Employee {
+  id                String         @id @default(uuid()) @db.Uuid
+  /// Human-facing identifier shown in the UI (e.g. "DEN-0042").
+  /// System-generated and immutable (PRD §8, §14).
+  employeeCode      String         @unique
+  firstName         String
+  lastName          String
+  /// Unique among NON-TERMINATED employees only, enforced by a partial unique
+  /// index (see the init migration). Termination is permanent and a rehire is a
+  /// new record (D38), so a returning employee must be able to reuse their work
+  /// email — a global unique constraint would make D38 unworkable in practice.
+  email             String
+  passwordHash      String
+  type              EmployeeType   @default(EMPLOYEE)
+  status            EmployeeStatus @default(ACTIVE)
+  designation       String?
+  joiningDate       DateTime       @db.Date
+  dateOfBirth       DateTime?      @db.Date
+  /// Employee-editable (PRD §13).
+  mobileNumber      String?
+  profileImageId    String?        @unique @db.Uuid
+  emergencyName     String?
+  emergencyRelation String?
+  emergencyMobile   String?
+  /**
+   * Employee-maintained, like the emergency contact beside it and for the same
+   * reason: HR does not collect it at onboarding, and the person it concerns is
+   * the one who knows it. Constrained to the eight ABO/Rh types by
+   * employee_blood_group_chk — a typo in this field is worse than a blank one.
+   */
+  bloodGroup        String?
+
+  terminatedAt      DateTime?
+  terminationReason String?
+  /// Set while status = INACTIVE. Kept as its own columns rather than reusing
+  /// the termination ones: a hold is not a departure, and conflating them
+  /// would make "has this person left?" unanswerable from the row.
+  heldAt            DateTime?
+  holdReason        String?
+  /// Informational only — nothing restores the account automatically. An
+  /// employee coming back early or late is ordinary, and a job that flipped
+  /// them to ACTIVE on a date nobody rechecked would hand back access without
+  /// anyone deciding to.
+  expectedReturnOn  DateTime? @db.Date
+  lastLoginAt       DateTime?
+  createdByAdminId  String?   @db.Uuid
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  profileImage       FileObject?                    @relation("EmployeeProfileImage", fields: [profileImageId], references: [id], onDelete: SetNull)
+  createdByAdmin     Admin?                         @relation("EmployeeCreatedBy", fields: [createdByAdminId], references: [id], onDelete: SetNull)
+  departmentHistory  EmployeeDepartmentAssignment[]
+  shiftAssignments   ShiftAssignment[]
+  dayOffs            EmployeeDayOff[]
+  salaries           EmployeeSalary[]
+  payslips           Payslip[]
+  payrollRunLines    PayrollRunLine[]
+  epfForm11          EpfForm11?
+  expenseClaims      ReimbursementClaim[]
+  assetAssignments   AssetAssignment[]
+  attendances        Attendance[]
+  bankDetail         BankDetail?
+  attendanceRequests AttendanceRequest[]
+  leaveRequests      LeaveRequest[]
+  leaveLedger        LeaveLedgerEntry[]
+  permissionRequests PermissionRequest[]
+  wfhRequests        WfhRequest[]
+  tasks              Task[]
+  queries            Query[]
+  notifications      Notification[]
+  deviceTokens       DeviceToken[]
+
+  @@index([status])
+  @@index([email])
+  @@index([employeeCode])
+  @@index([joiningDate])
+}
+
+// ---------------------------------------------------------------------------
+// ORGANISATION
+// ---------------------------------------------------------------------------
+
+model Department {
+  id        String           @id @default(uuid()) @db.Uuid
+  name      String           @unique
+  status    DepartmentStatus @default(ACTIVE)
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+
+  admins      Admin[]
+  assignments EmployeeDepartmentAssignment[]
+
+  @@index([status])
+}
+
+/// Temporal department membership (PRD §21, §98).
+/// An employee's CURRENT department is the row with effectiveTo = null.
+/// A transfer closes the open row and opens a new one — it never mutates
+/// history, so a record written in August still reads as "Tech" after a
+/// September move to Marketing.
+model EmployeeDepartmentAssignment {
+  id            String    @id @default(uuid()) @db.Uuid
+  employeeId    String    @db.Uuid
+  departmentId  String    @db.Uuid
+  effectiveFrom DateTime  @db.Date
+  effectiveTo   DateTime? @db.Date
+  createdAt     DateTime  @default(now())
+
+  employee   Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  department Department @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+
+  @@index([employeeId, effectiveFrom])
+  @@index([departmentId])
+  /// At most one open assignment per employee. Enforced by a partial unique
+  /// index added in a follow-up migration (Prisma cannot express WHERE):
+  ///   CREATE UNIQUE INDEX ON "EmployeeDepartmentAssignment"("employeeId")
+  ///     WHERE "effectiveTo" IS NULL;
+  @@index([employeeId, effectiveTo])
+}
+
+// ---------------------------------------------------------------------------
+// SHIFTS (PRD §47–§51) — fully dynamic, admin-managed. Dev seed only.
+// ---------------------------------------------------------------------------
+
+model Shift {
+  id                   String    @id @default(uuid()) @db.Uuid
+  /// Unique among shifts that have not been deleted — a partial index in raw
+  /// SQL (shift_name_live_unique_idx), so a deleted shift's name can be reused.
+  name                 String
+  /// Local wall-clock times, minutes since midnight (0–1439). Using minutes
+  /// rather than DateTime avoids a fake date component and makes the
+  /// overnight comparison below trivial.
+  startMinute          Int
+  endMinute            Int
+  /// True when endMinute <= startMinute, i.e. the shift crosses midnight.
+  /// Denormalised so attendance queries do not recompute it per row.
+  isOvernight          Boolean   @default(false)
+  breakType            BreakType
+  /// Expected break window and allowance, in minutes.
+  breakDurationMinutes Int
+  /// PRD §34 — currently 10, but configurable per shift rather than hard-coded.
+  graceMinutes         Int       @default(10)
+  isActive             Boolean   @default(true)
+  /// Set when an admin deletes a deactivated shift (2026-10-10). The row stays
+  /// because past ShiftAssignment rows point at it and PRD §49 forbids
+  /// overwriting them; it is only hidden from lists and pickers.
+  deletedAt            DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  assignments ShiftAssignment[]
+  attendances Attendance[]
+
+  @@index([isActive])
+}
+
+/// Date-ranged, per-employee shift assignment (PRD §48–§50).
+/// Rotation is expressed as consecutive rows, so week-by-week rotation needs
+/// no separate rotation engine. Attendance resolves the shift applicable to
+/// its workDate, and past rows are never overwritten.
+model ShiftAssignment {
+  id                String    @id @default(uuid()) @db.Uuid
+  employeeId        String    @db.Uuid
+  shiftId           String    @db.Uuid
+  effectiveFrom     DateTime  @db.Date
+  /// Null = open-ended.
+  effectiveTo       DateTime? @db.Date
+  assignedByAdminId String?   @db.Uuid
+  createdAt         DateTime  @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shift    Shift    @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+
+  @@index([employeeId, effectiveFrom])
+  @@index([shiftId])
+}
+
+/// Where an employee's salary or an intern's stipend is paid (2026-09-21).
+///
+/// One row per employee, so there is never ambiguity about which account is
+/// current. Changing it is an HR action, not a self-service one: an account
+/// number is the target of a common payroll fraud, where someone with a
+/// borrowed phone redirects a salary, and a transfer sent to the wrong account
+/// is hard to recall.
+model BankDetail {
+  id                String          @id @default(uuid()) @db.Uuid
+  employeeId        String          @unique @db.Uuid
+  accountHolderName String
+  bankName          String
+  branchName        String
+  /// Stored as given. Indian account numbers vary in length by bank and can
+  /// carry leading zeros, so this is a string and never a number.
+  accountNumber     String
+  /// Always upper case — IFSC is case-insensitive in practice but written
+  /// upper, and normalising on the way in keeps lookups and comparisons honest.
+  ifscCode          String
+  accountType       BankAccountType
+  /// Passbook front page. PRIVATE, like a medical certificate: reachable only
+  /// through a short-lived signed link, never by a Department Admin.
+  proofFileId       String?         @unique @db.Uuid
+  /// Who last wrote these values. Null when the employee entered them.
+  updatedByAdminId  String?         @db.Uuid
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  employee  Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  proofFile FileObject? @relation("BankProof", fields: [proofFileId], references: [id], onDelete: SetNull)
+  updatedBy Admin?      @relation("BankDetailUpdatedBy", fields: [updatedByAdminId], references: [id], onDelete: SetNull)
+}
+
+// ---------------------------------------------------------------------------
+// OFFICE LOCATION (PRD §29–§33) — admin-managed, one active at a time.
+// ---------------------------------------------------------------------------
+
+model OfficeLocation {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  latitude      Decimal  @db.Decimal(9, 6)
+  longitude     Decimal  @db.Decimal(9, 6)
+  radiusMeters  Int
+  isActive      Boolean  @default(false)
+  effectiveFrom DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  attendances Attendance[]
+
+  /// Only one row may have isActive = true. Enforced by a partial unique
+  /// index in a follow-up migration:
+  ///   CREATE UNIQUE INDEX ON "OfficeLocation"(("isActive")) WHERE "isActive";
+  @@index([isActive])
+}
+
+// ---------------------------------------------------------------------------
+// ATTENDANCE (PRD §26–§46)
+// ---------------------------------------------------------------------------
+
+/// One row per employee per WORK DATE — not per calendar date.
+/// workDate is the shift's business date, so a night shift starting 22:00 on
+/// the 5th and ending 06:00 on the 6th is a single row with workDate = the 5th
+/// and checkOutAt on the 6th. (Decided 2026-08-21.)
+///
+/// Every field prefixed with a snapshot comment is copied at write time and
+/// MUST NOT be recomputed later — that is what keeps history explainable when
+/// the shift or office location changes (PRD §30, §32, §58).
+model Attendance {
+  id         String           @id @default(uuid()) @db.Uuid
+  employeeId String           @db.Uuid
+  workDate   DateTime         @db.Date
+  status     AttendanceStatus
+
+  /// --- shift snapshot, resolved from ShiftAssignment at check-in ---
+  shiftId                  String? @db.Uuid
+  shiftNameSnapshot        String?
+  shiftStartMinuteSnapshot Int?
+  shiftEndMinuteSnapshot   Int?
+  graceMinutesSnapshot     Int?
+
+  /// --- check-in ---
+  checkInAt             DateTime?
+  checkInLatitude       Decimal?  @db.Decimal(9, 6)
+  checkInLongitude      Decimal?  @db.Decimal(9, 6)
+  checkInAccuracyMeters Int?
+  /// Distance from the office centre at the moment of the punch. Stored so an
+  /// admin can later see WHY the punch was accepted without re-deriving it
+  /// from coordinates that may since have moved.
+  checkInDistanceMeters Int?
+
+  /// --- check-out (never system-generated; PRD §40) ---
+  checkOutAt             DateTime?
+  checkOutLatitude       Decimal?  @db.Decimal(9, 6)
+  checkOutLongitude      Decimal?  @db.Decimal(9, 6)
+  checkOutAccuracyMeters Int?
+  checkOutDistanceMeters Int?
+
+  /// --- office location snapshot ---
+  officeLocationId     String?  @db.Uuid
+  officeLatSnapshot    Decimal? @db.Decimal(9, 6)
+  officeLngSnapshot    Decimal? @db.Decimal(9, 6)
+  officeRadiusSnapshot Int?
+
+  /// --- derived, computed once at write time ---
+  isLate            Boolean @default(false)
+  lateByMinutes     Int?
+  isEarlyCheckOut   Boolean @default(false)
+  earlyByMinutes    Int?
+  workedMinutes     Int?
+  totalBreakMinutes Int?
+
+  /// --- network, recorded for both punches ---
+  /// The address the punch arrived from, as Express resolved it behind the
+  /// proxy. Stored whether or not the IP check is switched on, so turning the
+  /// check on later can be judged against real traffic rather than guesswork.
+  checkInIpAddress  String?
+  checkOutIpAddress String?
+
+  /// True when the record originates from an approved AttendanceRequest
+  /// rather than from an employee punch (PRD §40).
+  isManualEntry Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  employee       Employee            @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shift          Shift?              @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  officeLocation OfficeLocation?     @relation(fields: [officeLocationId], references: [id], onDelete: SetNull)
+  breaks         AttendanceBreak[]
+  flags          AttendanceFlag[]
+  requests       AttendanceRequest[]
+
+  @@unique([employeeId, workDate])
+  @@index([workDate])
+  @@index([status])
+  @@index([employeeId, workDate])
+}
+
+/// PRD §44–§46: exactly one break per shift. The unique constraint on
+/// attendanceId makes "one break per shift" a database invariant rather than
+/// a rule that application code has to remember.
+model AttendanceBreak {
+  id              String    @id @default(uuid()) @db.Uuid
+  attendanceId    String    @unique @db.Uuid
+  type            BreakType
+  breakOutAt      DateTime
+  breakInAt       DateTime?
+  durationMinutes Int?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  attendance Attendance @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
+}
+
+model AttendanceFlag {
+  id                String             @id @default(uuid()) @db.Uuid
+  attendanceId      String             @db.Uuid
+  type              AttendanceFlagType
+  /// Human-readable detail for HR, e.g. "checked in 12 minutes after grace".
+  detail            String?
+  resolvedAt        DateTime?
+  resolvedByAdminId String?            @db.Uuid
+  createdAt         DateTime           @default(now())
+
+  attendance Attendance @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
+
+  @@index([attendanceId])
+  @@index([type])
+  @@index([resolvedAt])
+}
+
+/// PRD §41–§42. Reason is mandatory. Approval may CREATE or AMEND an
+/// Attendance row; that write sets Attendance.isManualEntry = true.
+model AttendanceRequest {
+  id                  String                @id @default(uuid()) @db.Uuid
+  employeeId          String                @db.Uuid
+  /// Null when the employee has no attendance row at all for that date.
+  attendanceId        String?               @db.Uuid
+  workDate            DateTime              @db.Date
+  type                AttendanceRequestType
+  requestedCheckInAt  DateTime?
+  requestedCheckOutAt DateTime?
+  requestedBreakOutAt DateTime?
+  requestedBreakInAt  DateTime?
+  /// Mandatory (PRD §41).
+  reason              String
+  status              RequestStatus         @default(PENDING)
+  reviewedByAdminId   String?               @db.Uuid
+  decisionAt          DateTime?
+  /// PRD §66 — optional.
+  rejectionReason     String?
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+
+  employee   Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  attendance Attendance? @relation(fields: [attendanceId], references: [id], onDelete: SetNull)
+  reviewedBy Admin?      @relation(fields: [reviewedByAdminId], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, workDate])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// LEAVE (PRD §52–§58)
+// ---------------------------------------------------------------------------
+
+model LeaveRequest {
+  id                          String        @id @default(uuid()) @db.Uuid
+  employeeId                  String        @db.Uuid
+  type                        LeaveType
+  fromDate                    DateTime      @db.Date
+  /// Null = full day. Present = partial-day leave (PRD §52).
+  fromTime                    DateTime?     @db.Time(0)
+  toDate                      DateTime      @db.Date
+  toTime                      DateTime?     @db.Time(0)
+  /// Chargeable days — WORKING days only. Non-working Saturdays, Sundays, and
+  /// holidays falling inside the range are excluded (decided 2026-08-21), so
+  /// Friday–Monday over a weekend charges 2, not 4. Supports halves for
+  /// partial-day leave. For CASUAL this is the amount written to the ledger on
+  /// approval; for SICK and LOSS_OF_PAY it is recorded but not charged.
+  days                        Decimal       @db.Decimal(4, 2)
+  /// Of `days`, how many are unpaid because the Casual Leave balance could not
+  /// cover them (decided 2026-09-21). An absence is one event, so a request for
+  /// five days against a balance of three stays ONE request charging three to
+  /// the ledger and leaving two as Loss of Pay — rather than being refused, or
+  /// split into two requests that could be approved and rejected separately
+  /// and leave the employee absent with no approved leave.
+  ///
+  /// Always 0 for SICK and LOSS_OF_PAY: neither touches the ledger, so there
+  /// is nothing for the balance to fall short of.
+  unpaidDays                  Decimal       @default(0) @db.Decimal(4, 2)
+  /// Total span including non-working days, kept so the exclusion above stays
+  /// auditable rather than being an unexplained discrepancy.
+  calendarDays                Int
+  /// CL balance at the moment of the approval decision, snapshotted so a
+  /// negative balance is explainable later.
+  balanceAtDecision           Decimal?      @db.Decimal(6, 2)
+  /// True when an admin knowingly approved a CASUAL request that pushed the
+  /// balance below zero (permitted 2026-08-21). Surfaced to HR rather than
+  /// hidden, since it is an override of the normal rule.
+  approvedIntoNegativeBalance Boolean       @default(false)
+  reason                      String
+  /// PRD §57: mandatory when type = SICK and days > 1. Enforced in the
+  /// service layer plus a CHECK constraint (see TECHNICAL_DESIGN.md).
+  medicalCertificateFileId    String?       @unique @db.Uuid
+  status                      RequestStatus @default(PENDING)
+  reviewedByAdminId           String?       @db.Uuid
+  decisionAt                  DateTime?
+  rejectionReason             String?
+  cancelledAt                 DateTime?
+  createdAt                   DateTime      @default(now())
+  updatedAt                   DateTime      @updatedAt
+
+  employee           Employee           @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  reviewedBy         Admin?             @relation(fields: [reviewedByAdminId], references: [id], onDelete: SetNull)
+  medicalCertificate FileObject?        @relation("LeaveMedicalCertificate", fields: [medicalCertificateFileId], references: [id], onDelete: Restrict)
+  ledgerEntries      LeaveLedgerEntry[]
+
+  @@index([employeeId, fromDate])
+  @@index([status])
+  @@index([type])
+}
+
+/// Append-only Casual Leave ledger (PRD §53–§55).
+///
+/// CASUAL only. SICK and LOSS_OF_PAY have no allocation, so they write no
+/// ledger rows at all.
+///
+/// The balance MAY go negative: an admin is permitted to approve a CASUAL
+/// request that exceeds the remaining balance (decided 2026-08-21). No CHECK
+/// constraint forbids a negative sum, and the accrual job must not "repair" one
+/// — a negative balance is a deliberate management decision, not corruption.
+///
+/// Interns accrue exactly as employees do (confirmed 2026-08-21): the job keys
+/// on status ACTIVE, not on EmployeeType.
+///
+/// Accrual stops when an employee is no longer ACTIVE. Termination therefore
+/// freezes the balance where it stood: no rows are deleted or adjusted, so the
+/// history stays readable (PRD §10) and no payroll assumption is baked in.
+/// Balance = SUM(amount). There is deliberately no mutable balance column:
+/// a counter can drift or be reset, a ledger cannot. ACCRUAL rows are written
+/// monthly from the employee's JOINING MONTH onward, full 1.00, never prorated
+/// (decided 2026-08-21). periodMonth + uniqueness makes the monthly accrual
+/// job idempotent — a double run cannot double-credit.
+model LeaveLedgerEntry {
+  id             String               @id @default(uuid()) @db.Uuid
+  employeeId     String               @db.Uuid
+  type           LeaveType            @default(CASUAL)
+  entryType      LeaveLedgerEntryType
+  /// Positive credits, negative debits.
+  amount         Decimal              @db.Decimal(6, 2)
+  /// First day of the accrual month, e.g. 2026-08-01. Null for non-ACCRUAL.
+  periodMonth    DateTime?            @db.Date
+  leaveRequestId String?              @db.Uuid
+  note           String?
+  createdAt      DateTime             @default(now())
+
+  employee     Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveRequest LeaveRequest? @relation(fields: [leaveRequestId], references: [id], onDelete: SetNull)
+
+  /// Idempotency guard for the monthly accrual job.
+  @@unique([employeeId, type, entryType, periodMonth])
+  @@index([employeeId, type])
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// PERMISSION (PRD §59–§61) and WFH (PRD §62–§63)
+// ---------------------------------------------------------------------------
+
+model PermissionRequest {
+  id                String        @id @default(uuid()) @db.Uuid
+  employeeId        String        @db.Uuid
+  date              DateTime      @db.Date
+  startTime         DateTime      @db.Time(0)
+  endTime           DateTime      @db.Time(0)
+  durationMinutes   Int
+  reason            String
+  status            RequestStatus @default(PENDING)
+  reviewedByAdminId String?       @db.Uuid
+  decisionAt        DateTime?
+  rejectionReason   String?
+  cancelledAt       DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  reviewedBy Admin?   @relation(fields: [reviewedByAdminId], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, date])
+  @@index([status])
+}
+
+model WfhRequest {
+  id                String        @id @default(uuid()) @db.Uuid
+  employeeId        String        @db.Uuid
+  fromDate          DateTime      @db.Date
+  toDate            DateTime      @db.Date
+  /// PRD §62 — optional.
+  reason            String?
+  status            RequestStatus @default(PENDING)
+  reviewedByAdminId String?       @db.Uuid
+  decisionAt        DateTime?
+  rejectionReason   String?
+  cancelledAt       DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  reviewedBy Admin?   @relation(fields: [reviewedByAdminId], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, fromDate])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// PERFORMANCE (PRD §68–§75)
+// ---------------------------------------------------------------------------
+
+/// Employee-created. Spans multiple days as ONE logical task (PRD §72) —
+/// per-day effort lives in TaskTimeEntry, not in duplicate task rows.
+model Task {
+  id          String     @id @default(uuid()) @db.Uuid
+  employeeId  String     @db.Uuid
+  title       String
+  description String?
+  status      TaskStatus @default(TODO)
+  startDate   DateTime?  @db.Date
+  dueDate     DateTime?  @db.Date
+  completedAt DateTime?
+  /// PRD §74: set when an admin first reviews. While true the employee may
+  /// read but not write the task, its subtasks, or its time entries.
+  isLocked    Boolean    @default(false)
+  lockedAt    DateTime?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  employee    Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  subtasks    Subtask[]
+  timeEntries TaskTimeEntry[]
+  reviews     TaskReview[]
+
+  @@index([employeeId, createdAt])
+  @@index([status])
+  @@index([isLocked])
+}
+
+model Subtask {
+  id        String     @id @default(uuid()) @db.Uuid
+  taskId    String     @db.Uuid
+  title     String
+  status    TaskStatus @default(TODO)
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+}
+
+/// PRD §71. Minutes, attributed to a work date, so multi-day effort is
+/// preserved per day while the task stays singular.
+model TaskTimeEntry {
+  id        String   @id @default(uuid()) @db.Uuid
+  taskId    String   @db.Uuid
+  workDate  DateTime @db.Date
+  minutes   Int
+  note      String?
+  createdAt DateTime @default(now())
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, workDate])
+}
+
+/// PRD §73–§74. Reviews accumulate as history; the first one locks the task.
+model TaskReview {
+  id        String   @id @default(uuid()) @db.Uuid
+  taskId    String   @db.Uuid
+  adminId   String   @db.Uuid
+  feedback  String
+  createdAt DateTime @default(now())
+
+  task  Task  @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  admin Admin @relation(fields: [adminId], references: [id], onDelete: Restrict)
+
+  @@index([taskId])
+}
+
+// ---------------------------------------------------------------------------
+// QUERIES & FEEDBACK (PRD §76–§85)
+// ---------------------------------------------------------------------------
+
+model Query {
+  id                     String      @id @default(uuid()) @db.Uuid
+  employeeId             String      @db.Uuid
+  subject                String
+  body                   String
+  /// PRD §84: when true, readable ONLY by SUPER_ADMIN and HR_ADMIN.
+  isConfidential         Boolean     @default(false)
+  status                 QueryStatus @default(PENDING)
+  /// Department at submission time. This is the ACCESS-CONTROL scope for
+  /// DEPARTMENT_ADMIN (PRD §24, §85, decided 2026-08-21): a Dept Admin reads
+  /// only non-confidential queries whose snapshot matches their department.
+  /// Snapshotted rather than joined through the employee so a later transfer
+  /// does not silently move an old query between admins (PRD §98).
+  departmentIdSnapshot   String?     @db.Uuid
+  departmentNameSnapshot String?
+  handlingAdminId        String?     @db.Uuid
+  resolvedAt             DateTime?
+  closedAt               DateTime?
+  createdAt              DateTime    @default(now())
+  updatedAt              DateTime    @updatedAt
+
+  employee       Employee             @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  handlingAdmin  Admin?               @relation("QueryHandler", fields: [handlingAdminId], references: [id], onDelete: SetNull)
+  messages       QueryMessage[]
+  reopenRequests QueryReopenRequest[]
+
+  @@index([employeeId])
+  @@index([status])
+  @@index([isConfidential])
+  @@index([departmentIdSnapshot, isConfidential])
+  @@index([createdAt])
+}
+
+model QueryMessage {
+  id            String    @id @default(uuid()) @db.Uuid
+  queryId       String    @db.Uuid
+  authorType    ActorType
+  /// Exactly one of these is set, matching authorType.
+  authorAdminId String?   @db.Uuid
+  body          String
+  createdAt     DateTime  @default(now())
+
+  query       Query  @relation(fields: [queryId], references: [id], onDelete: Cascade)
+  authorAdmin Admin? @relation(fields: [authorAdminId], references: [id], onDelete: SetNull)
+
+  @@index([queryId, createdAt])
+}
+
+/// PRD §83: an employee cannot reopen by simply replying. Reopening is an
+/// explicit request an admin approves or rejects.
+model QueryReopenRequest {
+  id                String            @id @default(uuid()) @db.Uuid
+  queryId           String            @db.Uuid
+  reason            String
+  status            QueryReopenStatus @default(PENDING)
+  reviewedByAdminId String?           @db.Uuid
+  decisionAt        DateTime?
+  rejectionReason   String?
+  createdAt         DateTime          @default(now())
+
+  query      Query  @relation(fields: [queryId], references: [id], onDelete: Cascade)
+  reviewedBy Admin? @relation(fields: [reviewedByAdminId], references: [id], onDelete: SetNull)
+
+  @@index([queryId])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// CALENDAR (PRD §89–§90)
+// ---------------------------------------------------------------------------
+
+/// The recurring baseline working week (decided 2026-08-21):
+/// DENDO operates six days; Sunday is normally non-working.
+///
+/// Temporal on purpose. If DENDO ever moves to a five-day week, a new row is
+/// opened rather than the old one edited, so a report over last year still
+/// evaluates last year's week (PRD §98). dayOfWeek follows ISO-ish convention
+/// with 0 = Sunday .. 6 = Saturday, interpreted in the organisation timezone.
+model WorkWeekRule {
+  id            String    @id @default(uuid()) @db.Uuid
+  dayOfWeek     Int
+  isWorkingDay  Boolean
+  effectiveFrom DateTime  @db.Date
+  effectiveTo   DateTime? @db.Date
+  createdAt     DateTime  @default(now())
+
+  @@index([dayOfWeek, effectiveFrom])
+}
+
+/// Per-date override of the baseline week.
+///
+/// This is how "which Saturdays are off this month" is configured (PRD §5,
+/// decided 2026-08-21). HR/Super Admin picks actual dates through the Admin
+/// Panel, so a month with five Saturdays works exactly like one with four —
+/// nothing in the system counts Saturdays or assumes an ordinal such as
+/// "the 2nd and 4th". There is deliberately no recurrence rule here: an
+/// explicit date list is what the business actually decides each month.
+///
+/// Also carries holidays and compensatory working days, so a single lookup
+/// answers "was this a working day" for any date.
+enum PayComponentType {
+  EARNING
+  DEDUCTION
+}
+
+/// How a component's amount is arrived at before HR adjusts it.
+/// Who a pay component is for (DENDO, 2026-10-21).
+///
+/// A full-time employee has a Basic Salary and no stipend; an intern has a
+/// Basic Stipend and no salary. Making that a property of the component beats
+/// matching on its name, which would break the moment somebody renames one.
+enum PayComponentAudience {
+  /// Offered to everybody — allowances, taxes, most deductions.
+  ALL
+  EMPLOYEE
+  INTERN
+}
+
+enum PayComponentCalculation {
+  /// A set figure, e.g. a travel allowance of 2000.
+  FIXED
+  /// A share of the employee's monthly gross, e.g. Basic at 50%.
+  PERCENT_OF_GROSS
+}
+
+enum PayslipStatus {
+  /// HR is still working on it. The employee cannot see it.
+  DRAFT
+  /// Issued. Locked, and visible to the employee.
+  PUBLISHED
+}
+
+/// The library of payslip lines HR can draw on (DENDO, 2026-10-15).
+///
+/// HR defines these once and picks which apply to each payslip, which is what
+/// lets one library serve "Basic Salary" for an employee and "Basic Stipend"
+/// for an intern without duplicating the setup.
+///
+/// Editing a component never changes a payslip already issued: every line is
+/// snapshotted onto the payslip when it is generated (the same principle as
+/// the attendance snapshots).
+model PayComponent {
+  id           String                  @id @default(uuid()) @db.Uuid
+  name         String                  @unique
+  type         PayComponentType
+  calculation  PayComponentCalculation @default(FIXED)
+  /// Who it is offered to when a payslip is generated.
+  appliesTo    PayComponentAudience    @default(ALL)
+  /// A rupee amount for FIXED, or a percentage (0-100) for PERCENT_OF_GROSS.
+  defaultValue Decimal                 @default(0) @db.Decimal(12, 2)
+  isActive     Boolean                 @default(true)
+  displayOrder Int                     @default(0)
+  /// Which ledger account it posts to in the journal entry. Null until an
+  /// admin maps it; the entry then groups it under an unmapped heading rather
+  /// than guessing an account name.
+  accountId    String?                 @db.Uuid
+  createdAt    DateTime                @default(now())
+  updatedAt    DateTime                @updatedAt
+
+  account        PayrollAccount?           @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  structureLines SalaryStructureLine[]
+  salaryLines    EmployeeSalaryLine[]
+  payrollLines   PayrollRunLineComponent[]
+
+  @@index([isActive, displayOrder])
+}
+
+/// What an employee is paid a month, with history (DENDO, 2026-10-15).
+///
+/// Append-only rather than a column on Employee, so a payslip issued months
+/// ago can still explain the figure it used. The salary in force on a date is
+/// the latest row whose effectiveFrom is on or before it.
+model EmployeeSalary {
+  id            String   @id @default(uuid()) @db.Uuid
+  employeeId    String   @db.Uuid
+  /// Monthly gross. Every percentage component is a share of this.
+  monthlyGross  Decimal  @db.Decimal(12, 2)
+  effectiveFrom DateTime @db.Date
+  note          String?
+  setByAdminId  String?  @db.Uuid
+  createdAt     DateTime @default(now())
+
+  /// The structure this breakdown was copied from, for reference. Null for a
+  /// figure recorded before structures existed, or one built by hand.
+  structureId String? @db.Uuid
+
+  employee  Employee             @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  structure SalaryStructure?     @relation(fields: [structureId], references: [id], onDelete: SetNull)
+  lines     EmployeeSalaryLine[]
+
+  /// One figure per employee per start date; revising the same date replaces it.
+  @@unique([employeeId, effectiveFrom])
+  @@index([employeeId, effectiveFrom])
+}
+
+/// One month's payslip for one person.
+///
+/// Everything printed on it is snapshotted here, because a payslip is a
+/// statement about a month that has passed: renaming a department or changing
+/// a component must never alter what was issued (PRD §98).
+model Payslip {
+  id          String        @id @default(uuid()) @db.Uuid
+  /// Human reference, e.g. PS-2026-10-004 (DENDO, 2026-10-26).
+  ///
+  /// Every payslip carries one, whether it came from a payroll run or was
+  /// generated on its own, so none of them looks half-finished and any of
+  /// them can be quoted by number. A run payslip carries this AND the run's
+  /// own PR- reference; they answer different questions.
+  reference   String?       @unique
+  employeeId  String        @db.Uuid
+  /// First day of the month it covers, e.g. 2026-07-01.
+  month       DateTime      @db.Date
+  status      PayslipStatus @default(DRAFT)
+  /// When the money is paid, which is usually in the following month.
+  payDate     DateTime      @db.Date
+  paymentMode String        @default("Bank Transfer")
+
+  /// --- snapshots, written at generation and never recomputed ---
+  monthlyGrossSnapshot         Decimal      @db.Decimal(12, 2)
+  employeeCodeSnapshot         String
+  employeeNameSnapshot         String
+  /// Whether they were a full-time employee or an intern when this was
+  /// issued (DENDO, 2026-10-26). Snapshotted like everything else on a
+  /// payslip, because what the document SHOWS depends on it — an intern's
+  /// payslip does not print the journal entry number — and somebody moving
+  /// from intern to employee must not change a payslip already issued.
+  employeeTypeSnapshot         EmployeeType @default(EMPLOYEE)
+  departmentSnapshot           String?
+  designationSnapshot          String?
+  /// The FULL account number (DENDO, 2026-10-23; D124). It held only the last
+  /// four from 2026-10-15, on the reasoning that a downloaded PDF hands the
+  /// number to whoever opens it; DENDO decided the document is expected to
+  /// carry the whole number, and a partial one is no use against a bank
+  /// statement. Payslips issued before that date were backfilled from the
+  /// employee's bank details, which is the only place the full number was.
+  bankAccountSnapshot          String?
+  bankNameSnapshot             String?
+  /// The letterhead, snapshotted too: if the registered address changes, the
+  /// payslips already issued keep the address that was on them when issued.
+  companyNameSnapshot          String       @default("DENDO")
+  companyAddressSnapshot       String?
+  /// The operations/admin office, already carrying its own label, and present
+  /// only when that second address was switched on at the time (2026-10-20).
+  companySecondAddressSnapshot String?
+  companyPanSnapshot           String?
+  companyGstinSnapshot         String?
+  footerNoteSnapshot           String?
+
+  /// --- the month worked (DENDO, 2026-10-20) ---
+  ///
+  /// Filled either by hand or from the attendance register, and stored on the
+  /// payslip like everything else on it: a correction to attendance months
+  /// later must not change a payslip somebody was already paid against.
+  /// Null throughout means HR left the block off, and it is not printed.
+  workingDays   Decimal? @db.Decimal(5, 2)
+  absentDays    Decimal? @db.Decimal(5, 2)
+  paymentDays   Decimal? @db.Decimal(5, 2)
+  unmarkedDays  Decimal? @db.Decimal(5, 2)
+  lossOfPayDays Decimal? @db.Decimal(5, 2)
+
+  /// Gross earned so far this leave year, counting issued payslips. Null while
+  /// HR chooses not to show year-to-date figures.
+  grossYearToDate Decimal? @db.Decimal(12, 2)
+
+  /// --- totals, derived from the lines below ---
+  totalEarnings   Decimal @db.Decimal(12, 2)
+  totalDeductions Decimal @db.Decimal(12, 2)
+  netPay          Decimal @db.Decimal(12, 2)
+
+  /// --- where this payslip came from (DENDO, 2026-10-22) ---
+  ///
+  /// Snapshotted references, printed on the document so a payslip can be
+  /// traced to the run that produced it and the accounting entry that booked
+  /// it. Null on a payslip generated one-off rather than from a run.
+  payrollRunReference   String?
+  /// The payroll entry for a payslip issued OUTSIDE a run, e.g.
+  /// PE-2027-03-001 (DENDO, 2026-10-26). Its own series: a PR- number means a
+  /// monthly run, and reusing it for a payslip that was never in one would
+  /// mislead anybody tracing it. Exactly one of the two is ever set.
+  payrollEntryReference String? @unique
+  journalEntryReference String?
+
+  publishedAt        DateTime?
+  publishedByAdminId String?   @db.Uuid
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  employee       Employee           @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  lines          PayslipLine[]
+  leaveLines     PayslipLeaveLine[]
+  payrollRunLine PayrollRunLine?
+  /// The entry booking THIS payslip alone, for one issued outside a run. A
+  /// payslip from a run is booked by the run's entry instead.
+  journalEntry   JournalEntry?
+
+  /// One payslip per person per month.
+  @@unique([employeeId, month])
+  @@index([month, status])
+}
+
+/// A single line on a payslip. The name is a snapshot, not a reference, so
+/// renaming a component leaves issued payslips alone.
+/// A row of the leave summary printed on a payslip.
+///
+/// A copy, like every other line: the balance shown is the balance as it stood
+/// when the payslip was issued, not whatever it is when somebody opens the PDF
+/// a year later.
+model PayslipLeaveLine {
+  id           String  @id @default(uuid()) @db.Uuid
+  payslipId    String  @db.Uuid
+  /// "Casual Leave", "Sick Leave", or "Leave" for an intern's single pool.
+  label        String
+  allocated    Decimal @db.Decimal(6, 2)
+  used         Decimal @db.Decimal(6, 2)
+  balance      Decimal @db.Decimal(6, 2)
+  displayOrder Int     @default(0)
+
+  payslip Payslip @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+
+  @@index([payslipId])
+}
+
+model PayslipLine {
+  id           String           @id @default(uuid()) @db.Uuid
+  payslipId    String           @db.Uuid
+  name         String
+  type         PayComponentType
+  /// Earned under this line so far this year, counting issued payslips. Null
+  /// when HR is not showing year-to-date figures.
+  yearToDate   Decimal?         @db.Decimal(12, 2)
+  amount       Decimal          @db.Decimal(12, 2)
+  displayOrder Int              @default(0)
+
+  payslip Payslip @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+
+  @@index([payslipId])
+}
+
+/// A day off for ONE employee, while everybody else works it (2026-10-15).
+///
+/// Built for comp-off: somebody works a non-working day and HR decides which
+/// day they may take instead. HR's decision IS the record — nothing here tracks
+/// what was earned, and there is no balance (DENDO, 2026-10-15).
+///
+/// Separate from WorkingDayException because that table is organisation-wide:
+/// its `date` is unique, one row per date for everyone, so a per-person day off
+/// cannot be expressed there at all.
+///
+/// The granting admin is kept on the row as well as in the audit log, so the
+/// reason survives next to the fact.
+model EmployeeDayOff {
+  id               String   @id @default(uuid()) @db.Uuid
+  employeeId       String   @db.Uuid
+  date             DateTime @db.Date
+  reason           String?
+  grantedByAdminId String?  @db.Uuid
+  createdAt        DateTime @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  /// One per person per date — granting the same day twice is a mistake, not a
+  /// second day off.
+  @@unique([employeeId, date])
+  @@index([date])
+}
+
+model WorkingDayException {
+  id               String                  @id @default(uuid()) @db.Uuid
+  date             DateTime                @unique @db.Date
+  type             WorkingDayExceptionType
+  /// Denormalised from `type` so the attendance resolver never has to map
+  /// exception types to a boolean — COMPENSATORY_WORKING_DAY is the only
+  /// type where this is true.
+  isWorkingDay     Boolean
+  reason           String?
+  createdByAdminId String?                 @db.Uuid
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+
+  @@index([date])
+  @@index([type])
+}
+
+/// Records that HR has configured a month's working calendar (D25).
+///
+/// Without this there is no way to tell "no Saturdays are off this month" from
+/// "nobody has set this month up yet" — both look like zero SATURDAY_OFF rows.
+/// The distinction matters because an unconfigured month defaults to all
+/// Saturdays working, and the admin dashboard warns about it.
+model MonthCalendarConfig {
+  /// First day of the configured month, e.g. 2026-09-01.
+  month               DateTime @id @db.Date
+  configuredByAdminId String?  @db.Uuid
+  configuredAt        DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+}
+
+/// Company-wide informational events. Department Admin is READ-ONLY
+/// (decided 2026-08-21); create/update/delete is Super Admin and HR Admin.
+model CalendarEvent {
+  id               String            @id @default(uuid()) @db.Uuid
+  title            String
+  type             CalendarEventType
+  startDate        DateTime          @db.Date
+  endDate          DateTime          @db.Date
+  description      String?
+  createdByAdminId String?           @db.Uuid
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  @@index([startDate, endDate])
+  @@index([type])
+}
+
+// ---------------------------------------------------------------------------
+// NOTIFICATIONS (PRD §86–§88)
+// ---------------------------------------------------------------------------
+
+model Notification {
+  id            String           @id @default(uuid()) @db.Uuid
+  /// Recipient is an employee OR an admin (PRD §86 — notifications are
+  /// relevant to both). Exactly one of the two id columns is set.
+  recipientType ActorType
+  employeeId    String?          @db.Uuid
+  adminId       String?          @db.Uuid
+  type          NotificationType
+  title         String
+  body          String
+  /// Loose pointer to the record that triggered this, e.g.
+  /// { "entity": "LeaveRequest", "id": "..." }. Deliberately untyped so a new
+  /// notification source needs no migration.
+  payload       Json?
+  readAt        DateTime?
+  createdAt     DateTime         @default(now())
+
+  employee Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  admin    Admin?    @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, createdAt])
+  @@index([adminId, createdAt])
+  @@index([employeeId, readAt])
+  @@index([adminId, readAt])
+}
+
+/// Employee/mobile only. Admins work in the browser and receive in-app
+/// notifications rather than FCM pushes, so no admin device token exists.
+model DeviceToken {
+  id         String         @id @default(uuid()) @db.Uuid
+  employeeId String         @db.Uuid
+  token      String         @unique
+  platform   DevicePlatform
+  lastSeenAt DateTime       @default(now())
+  createdAt  DateTime       @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId])
+}
+
+// ---------------------------------------------------------------------------
+// FILES (PRD §58, §103; TECH_STACK §54, §72)
+// ---------------------------------------------------------------------------
+
+/// Metadata only. Bytes live in object storage — MinIO locally, S3 later.
+/// Nothing is ever served from a public bucket; downloads go through an
+/// authorized endpoint that mints a short-lived signed URL.
+model FileObject {
+  id             String         @id @default(uuid()) @db.Uuid
+  storageKey     String         @unique
+  originalName   String
+  mimeType       String
+  sizeBytes      Int
+  visibility     FileVisibility @default(PRIVATE)
+  uploadedByType ActorType
+  uploadedById   String?        @db.Uuid
+  /// Retention (decided 2026-08-21): medical certificates are kept 1 year from
+  /// upload, then purged.
+  ///
+  /// Purging deletes the BYTES from object storage and stamps this column; the
+  /// row itself survives. LeaveRequest.medicalCertificateFileId is
+  /// onDelete: Restrict precisely so a retention job can never orphan or
+  /// silently rewrite an approved leave record (PRD §98) — the request keeps
+  /// showing that a certificate was supplied, and that it has since expired.
+  purgedAt       DateTime?
+  createdAt      DateTime       @default(now())
+
+  employeeProfile  Employee?           @relation("EmployeeProfileImage")
+  leaveCertificate LeaveRequest?       @relation("LeaveMedicalCertificate")
+  bankProof        BankDetail?         @relation("BankProof")
+  expenseReceipt   ReimbursementClaim? @relation("ReimbursementReceipt")
+
+  @@index([visibility])
+  @@index([purgedAt, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// AUDIT (PRD §96–§97)
+// ---------------------------------------------------------------------------
+
+/// Append-only. No update or delete endpoint exists for this table, and the
+/// application database role is granted INSERT/SELECT only (PRD §129).
+///
+/// actorName/actorEmail are snapshotted so a removed admin's history stays
+/// readable even though the Admin row may later be hard-deleted (PRD §95).
+model AuditLog {
+  id                 String    @id @default(uuid()) @db.Uuid
+  actorType          ActorType
+  actorAdminId       String?   @db.Uuid
+  actorNameSnapshot  String?
+  actorEmailSnapshot String?
+  /// e.g. "employee.terminate", "leave.approve", "office_location.update".
+  action             String
+  entityType         String
+  entityId           String?
+  beforeData         Json?
+  afterData          Json?
+  ipAddress          String?
+  userAgent          String?
+  createdAt          DateTime  @default(now())
+
+  actorAdmin Admin? @relation(fields: [actorAdminId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([entityType, entityId])
+  @@index([actorAdminId])
+  @@index([action])
+}
+
+// ---------------------------------------------------------------------------
+// SESSIONS
+// ---------------------------------------------------------------------------
+
+/// Server-side revocable refresh tokens (approved 2026-08-21).
+///
+/// Access tokens are short-lived and stateless; refresh tokens are stored so a
+/// session can be killed the instant an employee is terminated (PRD §6.5) or an
+/// admin account is removed (PRD §95). A purely stateless JWT scheme cannot do
+/// this, which is why this table is not optional.
+///
+/// Only the SHA-256 hash of the token is stored — a database leak must not hand
+/// over usable sessions, the same reasoning as bcrypt for passwords.
+model RefreshToken {
+  id           String    @id @default(uuid()) @db.Uuid
+  subjectType  ActorType
+  /// Exactly one of these is set, matching subjectType.
+  employeeId   String?   @db.Uuid
+  adminId      String?   @db.Uuid
+  tokenHash    String    @unique
+  expiresAt    DateTime
+  /// Set on logout, on rotation, or on bulk revocation at termination.
+  revokedAt    DateTime?
+  /// Points at the token that superseded this one, giving a rotation chain that
+  /// makes replay of an already-used refresh token detectable.
+  replacedById String?   @db.Uuid
+  userAgent    String?
+  ipAddress    String?
+  createdAt    DateTime  @default(now())
+
+  @@index([employeeId, revokedAt])
+  @@index([adminId, revokedAt])
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------------
+// GLOBAL SETTINGS (PRD §22 "Global settings")
+// ---------------------------------------------------------------------------
+
+/// Super Admin only. Typed accessors wrap this in the service layer so callers
+/// never read raw JSON.
+///
+/// Current keys:
+///   organizationTimezone              "Asia/Kolkata" (decided 2026-08-21)
+///   forgotCheckoutReminderDelayMinutes 60   (PRD §39, §87)
+///   casualLeaveMaxRequestDays          7    (PRD §55)
+///   casualLeaveMonthlyAccrual          1    (PRD §53)
+///
+/// organizationTimezone is authoritative for every business date boundary:
+/// workDate resolution, grace-period evaluation, monthly CL accrual, and
+/// working-day lookup. Timestamps are stored UTC; the timezone converts them to
+/// business dates. Server local time is never used, so a server in another
+/// region cannot shift attendance onto the wrong day.
+model SystemSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+/// Failed sign-in attempts, counted per address and per account (2026-10-12).
+///
+/// In the database rather than in memory so a restart or a second API
+/// instance does not hand an attacker a fresh allowance.
+///
+/// `key` is `ip:<address>` or `acct:<email>`. The account key is the email as
+/// typed, whether or not any account has it — locking only real accounts would
+/// let a caller tell real addresses from invented ones by which get locked.
+model LoginThrottle {
+  key             String    @id
+  failures        Int       @default(0)
+  /// When the current run of failures began. A failure after the window has
+  /// passed starts a new run rather than adding to a stale one.
+  windowStartedAt DateTime
+  lockedUntil     DateTime?
+  updatedAt       DateTime  @updatedAt
+
+  @@index([updatedAt])
+}
+
+// ---------------------------------------------------------------------------
+// REIMBURSEMENT (PRD §117b)
+// ---------------------------------------------------------------------------
+
+/// Paid separately from salary (DENDO, 2026-10-15), so a claim never touches a
+/// payslip. PAID is its own step after APPROVED: approving says the company
+/// owes it, and only HR knows when the money actually went out.
+enum ReimbursementStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+  PAID
+}
+
+/// What a claim can be filed under. Configurable from the panel, like
+/// PayComponent — DENDO adds and removes these, no list of kinds lives in code.
+model ExpenseCategory {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String   @unique
+  /// Retired categories stay out of the employee's picker but keep their name
+  /// readable on the claims that used them.
+  isActive     Boolean  @default(true)
+  displayOrder Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  claims ReimbursementClaim[]
+}
+
+/// An employee claiming back what they spent for the company.
+model ReimbursementClaim {
+  id                   String              @id @default(uuid()) @db.Uuid
+  employeeId           String              @db.Uuid
+  categoryId           String?             @db.Uuid
+  /// Copied at submission. A category renamed or removed afterwards leaves
+  /// every claim already filed reading exactly as it was filed.
+  categoryNameSnapshot String
+  /// What exactly was spent on, in the employee's own words.
+  description          String
+  amount               Decimal             @db.Decimal(12, 2)
+  /// The date of the spending, not of the claim.
+  spentOn              DateTime            @db.Date
+  /// Mandatory above `reimbursementReceiptRequiredAbove` (DENDO: 100).
+  receiptFileId        String?             @unique @db.Uuid
+  status               ReimbursementStatus @default(PENDING)
+
+  reviewedByAdminId String?   @db.Uuid
+  decisionAt        DateTime?
+  rejectionReason   String?
+  cancelledAt       DateTime?
+  /// When HR recorded that the money went out, and how.
+  paidAt            DateTime?
+  paymentMode       String?
+  paymentNote       String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  employee Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  /// SetNull, not Cascade: deleting a category must never delete a claim, and
+  /// the snapshot above is what the claim actually displays.
+  category ExpenseCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  /// Restrict, like a medical certificate: a retention job must not be able to
+  /// orphan the evidence behind a claim that was paid (PRD §98).
+  receipt  FileObject?      @relation("ReimbursementReceipt", fields: [receiptFileId], references: [id], onDelete: Restrict)
+
+  @@index([employeeId, status])
+  @@index([status, createdAt])
+  @@index([spentOn])
+}
+
+// ---------------------------------------------------------------------------
+// ASSETS (PRD §117c)
+// ---------------------------------------------------------------------------
+
+/// Physical items and digital accounts alike (DENDO, 2026-10-15).
+enum AssetKind {
+  /// Laptops, phones, SIMs, keys — something you can hand over.
+  PHYSICAL
+  /// An account assigned to a person: a tool login, a mailbox, a licence seat.
+  DIGITAL
+}
+
+/// Recorded when an asset is registered, and again when it comes back, so a
+/// laptop that returns damaged says so (DENDO, 2026-10-16).
+enum AssetCondition {
+  NEW
+  GOOD
+  FAIR
+  DAMAGED
+}
+
+model Asset {
+  id           String         @id @default(uuid()) @db.Uuid
+  /// DENDO's own tag, e.g. DEN-LAP-001. Required and unique — the serial is
+  /// optional because a SIM or a Canva login has none (DENDO, 2026-10-16).
+  tag          String         @unique
+  name         String
+  kind         AssetKind      @default(PHYSICAL)
+  /// The serial number of a physical item, or the login/account name of a
+  /// digital one. One field, because it answers the same question: which
+  /// particular thing is this.
+  identifier   String?
+  category     String?
+  purchaseDate DateTime?      @db.Date
+  purchaseCost Decimal?       @db.Decimal(12, 2)
+  condition    AssetCondition @default(GOOD)
+  notes        String?
+
+  /// Taken out of service. The row stays, because its assignment history is a
+  /// record of who held it — the same reasoning as a deactivated shift (D71).
+  retiredAt     DateTime?
+  retiredReason String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  assignments AssetAssignment[]
+
+  @@index([kind, retiredAt])
+  @@index([name])
+}
+
+/// Who held an asset, and when. Temporal, like the department and shift
+/// assignments: returning an asset closes the row rather than deleting it, so
+/// the history survives (PRD §98).
+model AssetAssignment {
+  id                String   @id @default(uuid()) @db.Uuid
+  assetId           String   @db.Uuid
+  employeeId        String   @db.Uuid
+  assignedOn        DateTime @db.Date
+  assignedByAdminId String?  @db.Uuid
+  assignNote        String?
+
+  /// The employee's own acknowledgement that they received it. Null until they
+  /// confirm, which is the point that matters when something goes missing.
+  acknowledgedAt DateTime?
+
+  returnedOn        DateTime?       @db.Date
+  returnCondition   AssetCondition?
+  returnNote        String?
+  returnedToAdminId String?         @db.Uuid
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  asset    Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([assetId, returnedOn])
+  @@index([employeeId, returnedOn])
+}
+
+// ---------------------------------------------------------------------------
+// PAYROLL MANAGEMENT (PRD §117d, DENDO 2026-10-22)
+//
+// The module that turns a salary structure, a month's working days and HR's
+// judgement about leave into a payslip and an accounting entry.
+//
+// Three rules shape all of it:
+//
+//  - **Every input is HR's; only the arithmetic is the system's.** Working
+//    days, LOP days and each component's figure are entered or confirmed by
+//    HR — the records suggest, they never decide (D78 as revised, D109).
+//  - **Approved payroll is frozen.** Every figure a run used is copied onto
+//    its own rows, so editing a structure or correcting attendance afterwards
+//    cannot move a number somebody was paid against.
+//  - **Nothing is hardcoded.** The LOP divisor is the working days HR set for
+//    that month; the accounts a component posts to are an admin-managed list;
+//    no statutory rate ships with the system (DENDO, 2026-10-22).
+// ---------------------------------------------------------------------------
+
+/// Only MONTHLY exists today (DENDO, 2026-10-22). An enum rather than an
+/// assumption, so a weekly or fortnightly run is an addition and not a rewrite.
+enum PayrollFrequency {
+  MONTHLY
+}
+
+/// Where a run stands. Each step forward is somebody's deliberate act.
+enum PayrollRunStatus {
+  /// Being prepared. Recalculates freely as inputs change.
+  DRAFT
+  /// HR has checked it. Still recalculable, but the check is recorded.
+  REVIEWED
+  /// Signed off by a Super Admin. Frozen: payslips and the journal entry may
+  /// now be generated, and no figure may change.
+  APPROVED
+  /// The money has gone out. A separate act — approving does not pay, and
+  /// neither does generating the journal entry (DENDO, 2026-10-22).
+  PAID
+  /// Abandoned. Kept rather than deleted, so the month's history is honest,
+  /// and it frees the month for another run.
+  CANCELLED
+}
+
+/// A reusable breakdown HR assigns to people (DENDO, 2026-10-22).
+///
+/// "DENDO Full-time 2026" and "DENDO Intern" are two structures, which is how
+/// an intern's stipend and an employee's salary stop having to share one shape.
+/// Assigning a structure COPIES its lines onto the person's salary record, so
+/// editing the structure later changes who is assigned it next and nobody who
+/// already was (D110).
+model SalaryStructure {
+  id               String               @id @default(uuid()) @db.Uuid
+  name             String               @unique
+  /// Who it is meant for. Advisory — it narrows the picker, it does not forbid.
+  appliesTo        PayComponentAudience @default(ALL)
+  note             String?
+  isActive         Boolean              @default(true)
+  createdByAdminId String?              @db.Uuid
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  lines    SalaryStructureLine[]
+  salaries EmployeeSalary[]
+
+  @@index([isActive, name])
+}
+
+/// One component in a structure, with what it starts at.
+model SalaryStructureLine {
+  id           String                  @id @default(uuid()) @db.Uuid
+  structureId  String                  @db.Uuid
+  componentId  String                  @db.Uuid
+  calculation  PayComponentCalculation @default(FIXED)
+  /// A rupee amount for FIXED, or a percentage (0-100) of monthly gross.
+  value        Decimal                 @db.Decimal(12, 2)
+  displayOrder Int                     @default(0)
+
+  structure SalaryStructure @relation(fields: [structureId], references: [id], onDelete: Cascade)
+  component PayComponent    @relation(fields: [componentId], references: [id], onDelete: Restrict)
+
+  /// A component appears once in a structure; twice is a mistake, not two lines.
+  @@unique([structureId, componentId])
+  @@index([structureId, displayOrder])
+}
+
+/// One component of one person's own breakdown, as it stood from a date.
+///
+/// Copied from the structure when it was assigned and editable per person
+/// thereafter: a mid-year raise to one allowance for one person is an edit
+/// here, not a new structure for everybody.
+model EmployeeSalaryLine {
+  id               String                  @id @default(uuid()) @db.Uuid
+  employeeSalaryId String                  @db.Uuid
+  componentId      String?                 @db.Uuid
+  /// Snapshotted, so a renamed component leaves the salary record readable.
+  name             String
+  type             PayComponentType
+  calculation      PayComponentCalculation @default(FIXED)
+  value            Decimal                 @db.Decimal(12, 2)
+  displayOrder     Int                     @default(0)
+
+  salary    EmployeeSalary @relation(fields: [employeeSalaryId], references: [id], onDelete: Cascade)
+  component PayComponent?  @relation(fields: [componentId], references: [id], onDelete: SetNull)
+
+  @@index([employeeSalaryId, displayOrder])
+}
+
+/// A ledger account a pay component posts to, named by an admin.
+///
+/// An admin-managed list rather than names written into the code, because a
+/// chart of accounts is the accountant's to decide and ours to record
+/// (DENDO, 2026-10-22). DENDO has no accounting module; these names exist so
+/// the journal entry can be read and keyed in, or exported.
+model PayrollAccount {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @unique
+  /// The accountant's own code for it, if they use one.
+  code      String?
+  note      String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  components PayComponent[]
+
+  @@index([isActive, name])
+}
+
+/// One month's payroll for the whole company — the payroll entry.
+model PayrollRun {
+  id        String           @id @default(uuid()) @db.Uuid
+  /// Human reference printed on every payslip in the run, e.g. PR-2026-10-001.
+  reference String           @unique
+  /// First day of the month being paid for, e.g. 2026-10-01.
+  month     DateTime         @db.Date
+  frequency PayrollFrequency @default(MONTHLY)
+  status    PayrollRunStatus @default(DRAFT)
+
+  /// The month's working days, set by HR once for everybody and overridable
+  /// per person. This is also the LOP divisor — which is why no divisor is
+  /// written into the code (DENDO, 2026-10-22).
+  workingDays Decimal  @db.Decimal(5, 2)
+  /// When the money is paid. Needed before payslips can be generated.
+  payDate     DateTime @db.Date
+  note        String?
+
+  /// --- totals across the run, recomputed on every recalculation ---
+  totalGross      Decimal @default(0) @db.Decimal(14, 2)
+  totalLop        Decimal @default(0) @db.Decimal(14, 2)
+  totalDeductions Decimal @default(0) @db.Decimal(14, 2)
+  totalNet        Decimal @default(0) @db.Decimal(14, 2)
+
+  /// --- who did what, and when ---
+  preparedByAdminId  String?   @db.Uuid
+  reviewedByAdminId  String?   @db.Uuid
+  reviewedAt         DateTime?
+  approvedByAdminId  String?   @db.Uuid
+  approvedAt         DateTime?
+  paidByAdminId      String?   @db.Uuid
+  paidAt             DateTime?
+  cancelledByAdminId String?   @db.Uuid
+  cancelledAt        DateTime?
+  cancelReason       String?
+
+  /// Set once an approved run has been changed and needs signing off again.
+  needsReapproval Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  lines        PayrollRunLine[]
+  journalEntry JournalEntry?
+
+  /// Not unique on month here: a CANCELLED run must leave the month free, and
+  /// Prisma cannot express a WHERE clause on an index. The rule is a partial
+  /// unique index written by hand in
+  /// `migrations/20261022170000_one_live_payroll_run_per_month` —
+  /// UNIQUE (month) WHERE status <> 'CANCELLED'. Keep the two in step.
+  @@index([month, status])
+  @@index([status])
+}
+
+/// One person inside a run.
+model PayrollRunLine {
+  id         String @id @default(uuid()) @db.Uuid
+  runId      String @db.Uuid
+  employeeId String @db.Uuid
+
+  /// --- who they were at the time ---
+  employeeCodeSnapshot String
+  employeeNameSnapshot String
+  employeeTypeSnapshot EmployeeType
+  departmentSnapshot   String?
+  designationSnapshot  String?
+
+  /// --- the month's inputs. Suggested from the records, confirmed by HR ---
+  workingDays   Decimal @db.Decimal(5, 2)
+  /// Days present, from the attendance register. Informational: no pay is
+  /// derived from it (D106).
+  workedDays    Decimal @default(0) @db.Decimal(5, 2)
+  paidLeaveDays Decimal @default(0) @db.Decimal(5, 2)
+  /// Unpaid leave the balance could not cover, plus Loss of Pay requests.
+  /// HR's figure; the records only propose it.
+  lopDays       Decimal @default(0) @db.Decimal(5, 2)
+  absentDays    Decimal @default(0) @db.Decimal(5, 2)
+  unmarkedDays  Decimal @default(0) @db.Decimal(5, 2)
+  /// Working days less LOP days. Absences are counted but never deducted
+  /// (D106).
+  payableDays   Decimal @db.Decimal(5, 2)
+
+  /// Which of the fields above HR typed rather than accepted. Drives the
+  /// "edited" marking in the panel, and is why automatic and manual figures
+  /// are never confused for one another.
+  overriddenFields String[]
+
+  /// --- money ---
+  monthlyGross    Decimal @db.Decimal(12, 2)
+  grossEarnings   Decimal @default(0) @db.Decimal(12, 2)
+  lopAmount       Decimal @default(0) @db.Decimal(12, 2)
+  otherDeductions Decimal @default(0) @db.Decimal(12, 2)
+  totalDeductions Decimal @default(0) @db.Decimal(12, 2)
+  netPay          Decimal @default(0) @db.Decimal(12, 2)
+
+  /// Why this line cannot be approved yet — no salary structure, no
+  /// attendance, a negative net. Empty means it is ready.
+  validationCodes String[]
+  /// Left out of the run by HR, with a reason, rather than deleted.
+  isExcluded      Boolean  @default(false)
+  excludeReason   String?
+
+  /// The payslip generated from this line, once the run was approved.
+  payslipId String? @unique @db.Uuid
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  run        PayrollRun                @relation(fields: [runId], references: [id], onDelete: Cascade)
+  employee   Employee                  @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  payslip    Payslip?                  @relation(fields: [payslipId], references: [id], onDelete: SetNull)
+  components PayrollRunLineComponent[]
+  overrides  PayrollOverride[]
+
+  /// One line per person per run — this is what stops a duplicate payroll.
+  @@unique([runId, employeeId])
+  @@index([runId])
+  @@index([employeeId])
+}
+
+/// One earning or deduction on one person's line, with what it worked out to.
+model PayrollRunLineComponent {
+  id           String                  @id @default(uuid()) @db.Uuid
+  runLineId    String                  @db.Uuid
+  componentId  String?                 @db.Uuid
+  name         String
+  type         PayComponentType
+  calculation  PayComponentCalculation @default(FIXED)
+  /// What it was configured as: an amount, or a percentage of monthly gross.
+  value        Decimal                 @db.Decimal(12, 2)
+  /// What that came to for this month, after any proration.
+  amount       Decimal                 @db.Decimal(12, 2)
+  /// True when HR typed the amount instead of letting it be worked out.
+  isOverridden Boolean                 @default(false)
+  displayOrder Int                     @default(0)
+
+  runLine   PayrollRunLine @relation(fields: [runLineId], references: [id], onDelete: Cascade)
+  component PayComponent?  @relation(fields: [componentId], references: [id], onDelete: SetNull)
+
+  @@index([runLineId, displayOrder])
+}
+
+/// Every manual change to a payroll figure, with the reason HR gave.
+///
+/// Append-only. The run line carries the current value; this carries how it
+/// got there, which is what an audit of a month's pay actually asks for.
+model PayrollOverride {
+  id               String   @id @default(uuid()) @db.Uuid
+  runLineId        String   @db.Uuid
+  /// The field or component changed, e.g. "lopDays" or "component:<uuid>".
+  field            String
+  /// Held as text because the fields are of different types and the record is
+  /// for reading, not recomputing.
+  previousValue    String
+  newValue         String
+  reason           String
+  changedByAdminId String?  @db.Uuid
+  createdAt        DateTime @default(now())
+
+  runLine PayrollRunLine @relation(fields: [runLineId], references: [id], onDelete: Cascade)
+
+  @@index([runLineId, createdAt])
+}
+
+/// The accounting entry for an approved run (DENDO, 2026-10-22).
+///
+/// Self-contained: DENDO has no accounting module, so this is a record to be
+/// read, exported and keyed into whatever the accountant uses. Generating it
+/// does not pay anybody, and it does not advance the run's status.
+model JournalEntry {
+  id        String   @id @default(uuid()) @db.Uuid
+  /// Human reference printed on the payslip, e.g. JE-2026-10-001.
+  reference String   @unique
+  /// An entry books EITHER a whole payroll run OR one payslip issued outside
+  /// a run — never both and never neither. A payslip issued on its own used
+  /// to reach no entry at all, which meant money paid with no accounting
+  /// record (DENDO, 2026-10-26). Prisma cannot express an exclusive-or, so a
+  /// CHECK constraint in the migration enforces it.
+  runId     String?  @unique @db.Uuid
+  payslipId String?  @unique @db.Uuid
+  entryDate DateTime @db.Date
+  narration String?
+
+  /// Equal by construction; stored so an imbalance is visible rather than
+  /// having to be recomputed to be noticed.
+  totalDebit  Decimal @db.Decimal(14, 2)
+  totalCredit Decimal @db.Decimal(14, 2)
+
+  createdByAdminId String?  @db.Uuid
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  run     PayrollRun?        @relation(fields: [runId], references: [id], onDelete: Cascade)
+  payslip Payslip?           @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+  lines   JournalEntryLine[]
+}
+
+/// One debit or credit of a journal entry.
+model JournalEntryLine {
+  id             String  @id @default(uuid()) @db.Uuid
+  journalEntryId String  @db.Uuid
+  /// Snapshotted from PayrollAccount, so renaming an account leaves entries
+  /// already made exactly as they were.
+  accountName    String
+  accountCode    String?
+  debit          Decimal @default(0) @db.Decimal(14, 2)
+  credit         Decimal @default(0) @db.Decimal(14, 2)
+  description    String?
+  displayOrder   Int     @default(0)
+
+  journalEntry JournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+
+  @@index([journalEntryId, displayOrder])
+}
+
+/// The employee's EPF Form 11 declaration (DENDO, 2026-10-22).
+///
+/// A joining document, deliberately NOT part of pay calculation: DENDO
+/// deducts no provident fund today, and recording the declaration is not the
+/// same as operating a scheme (D111). One per employee, editable.
+model EpfForm11 {
+  id         String @id @default(uuid()) @db.Uuid
+  employeeId String @unique @db.Uuid
+
+  /// Whether they were ever a member of EPF or the Pension Scheme before.
+  wasEpfMember          Boolean   @default(false)
+  wasPensionMember      Boolean   @default(false)
+  /// Held as given. Not validated against any format — a wrong-looking UAN is
+  /// the employee's to correct, and refusing it would just mean no record.
+  uan                   String?
+  previousPfNumber      String?
+  previousPensionNumber String?
+  dateOfExitPrevious    DateTime? @db.Date
+  /// For an international worker, which the form asks about separately.
+  isInternationalWorker Boolean   @default(false)
+  passportNumber        String?
+  passportValidFrom     DateTime? @db.Date
+  passportValidTo       DateTime? @db.Date
+
+  /// The declaration itself: who signed it and when.
+  declaredOn     DateTime? @db.Date
+  note           String?
+  /// The scanned, signed form, if one was uploaded.
+  documentFileId String?   @db.Uuid
+
+  recordedByAdminId String?  @db.Uuid
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+}

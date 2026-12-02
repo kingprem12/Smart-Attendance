@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "AttendanceFlagType" ADD VALUE 'CHECK_OUT_OUTSIDE_GEOFENCE';

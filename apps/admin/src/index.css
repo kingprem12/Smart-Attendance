@@ -1,0 +1,228 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /*
+   * Premium blue. Neutrals carry a slight blue cast so greys sit beside the
+   * primary instead of looking muddy next to it.
+   */
+  :root {
+    --background: 213 30% 97%;
+    --foreground: 222 45% 12%;
+
+    --surface: 0 0% 100%;
+    --card: 0 0% 100%;
+    --card-foreground: 222 45% 12%;
+
+    --primary: 221 83% 53%;
+    --primary-hover: 221 78% 47%;
+    --primary-foreground: 0 0% 100%;
+    --primary-subtle: 214 95% 96%;
+
+    --secondary: 213 27% 95%;
+    --secondary-foreground: 222 40% 22%;
+
+    --muted: 213 27% 96%;
+    --muted-foreground: 215 18% 44%;
+
+    --accent: 213 32% 93%;
+    --accent-foreground: 222 45% 16%;
+
+    --destructive: 0 72% 48%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 158 64% 30%;
+    --success-foreground: 0 0% 100%;
+
+    --warning: 30 92% 36%;
+    --warning-foreground: 0 0% 100%;
+
+    /* Calendar day states (2026-10-15). Three categorical hues plus the
+       neutral, validated as a set against the white card surface: worst
+       all-pairs colour-blind separation dE 9.2 and normal-vision dE 24.0, both
+       clear of the floors. Aqua sits below 3:1 against white, which is allowed
+       only because every state also carries a visible text label and a legend
+       entry — identity never rests on colour alone. Do not substitute these by
+       eye; re-run the validator. */
+    --cal-leave: 213 68% 50%;
+    --cal-leave-tint: 213 88% 96%;
+    --cal-wfh: 159 73% 40%;
+    --cal-wfh-tint: 159 93% 96%;
+    --cal-event: 17 82% 56%;
+
+    --border: 214 26% 90%;
+    --border-strong: 214 20% 80%;
+    --input: 214 22% 86%;
+    --ring: 221 83% 53%;
+
+    --shadow: 221 45% 22%;
+  }
+
+  /* Inert until something adds `.dark`; defined so the tokens stay complete. */
+  .dark {
+    --background: 222 40% 8%;
+    --foreground: 213 30% 93%;
+    --surface: 222 34% 11%;
+    --card: 222 34% 11%;
+    --card-foreground: 213 30% 93%;
+    --primary: 217 91% 66%;
+    --primary-hover: 217 91% 72%;
+    --primary-foreground: 222 47% 11%;
+    --primary-subtle: 221 45% 18%;
+    --secondary: 217 26% 18%;
+    --secondary-foreground: 213 30% 93%;
+    --muted: 217 26% 16%;
+    --muted-foreground: 215 16% 62%;
+    --accent: 217 26% 20%;
+    --accent-foreground: 213 30% 95%;
+    --destructive: 0 72% 60%;
+    --destructive-foreground: 0 30% 10%;
+    --success: 158 58% 48%;
+    --success-foreground: 158 60% 8%;
+    --warning: 36 94% 60%;
+    --warning-foreground: 30 60% 10%;
+    /* The same three hues stepped for a dark surface, not an inversion. */
+    --cal-leave: 213 77% 56%;
+    --cal-leave-tint: 213 77% 18%;
+    --cal-wfh: 159 73% 36%;
+    --cal-wfh-tint: 159 73% 18%;
+    --cal-event: 17 70% 50%;
+
+    --border: 217 24% 20%;
+    --border-strong: 217 20% 30%;
+    --input: 217 22% 25%;
+    --ring: 217 91% 66%;
+    --shadow: 222 60% 2%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: 'cv02' 1, 'cv03' 1, 'cv04' 1, 'calt' 1;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Figures in tables and stat cards are read by scanning; they must line up. */
+  table,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background;
+  }
+
+  ::selection {
+    @apply bg-primary/20;
+  }
+
+  /* Prevent browser default autofill box from breaking transparent and themed inputs */
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  input:-webkit-autofill:active {
+    transition: background-color 500000s ease-in-out 0s;
+  }
+
+  /* A 16px system scrollbar eats real layout width in the sidebar and dialogs. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border-strong)) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 9px;
+    height: 9px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply rounded-full border-[3px] border-solid border-transparent bg-clip-content;
+    background-color: hsl(var(--border-strong));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/**
+ * Report printing.
+ *
+ * "Download PDF" prints the report through the browser's own Save as PDF
+ * rather than rebuilding every table in a PDF library. The sheet on paper is
+ * then the sheet on screen — one layout to maintain, and no second renderer to
+ * drift out of step with it.
+ *
+ * Only #report-sheet survives: the shell, navigation and filter controls are
+ * removed by walking up from the sheet and hiding every sibling.
+ */
+@media print {
+  @page {
+    size: A4 landscape;
+    margin: 12mm;
+  }
+
+  body {
+    background: #fff;
+  }
+
+  /* Hide everything, then re-show the sheet and its ancestors. */
+  body * {
+    visibility: hidden;
+  }
+
+  #report-sheet,
+  #report-sheet * {
+    visibility: visible;
+  }
+
+  #report-sheet {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 0;
+  }
+
+  /* Cards become plain blocks — shadows waste toner and print as grey mud. */
+  #report-sheet [class*='rounded-'],
+  #report-sheet [class*='shadow-'] {
+    box-shadow: none !important;
+  }
+
+  /* Keep a section and its heading together where the paper allows. */
+  .break-inside-avoid {
+    break-inside: avoid;
+  }
+
+  /* Repeat table headers on every page of a long register. */
+  thead {
+    display: table-header-group;
+  }
+
+  tr {
+    break-inside: avoid;
+  }
+
+  /* Scroll containers must not clip on paper. */
+  #report-sheet .overflow-x-auto {
+    overflow: visible !important;
+  }
+}

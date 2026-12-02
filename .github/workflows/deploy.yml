@@ -1,0 +1,178 @@
+name: Deploy
+
+# Production deployment, gated on CI.
+#
+# `workflow_run` fires after the CI workflow finishes, and the conclusion is
+# checked below — so a red build never reaches the server. Only `main`
+# deploys: `test` and pull requests build and verify without touching the
+# live system, which is the point of the two-branch split.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  deploy:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    # `completed` includes failure and cancellation, so the conclusion has to
+    # be asserted explicitly — without this, a failing test suite would still
+    # deploy.
+    if: github.event.workflow_run.conclusion == 'success'
+
+    # Two deploys at once would race over the same directories and the same
+    # PM2 process. Later runs wait rather than interleave.
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+
+    # Lets the repository require a manual approval later by adding reviewers
+    # to this environment, without editing the workflow.
+    environment: production
+
+    steps:
+      # workflow_run defaults to the default branch, not the commit that
+      # triggered CI. Pinning the SHA means what deploys is exactly what was
+      # tested, even if another push lands mid-run.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      # Both apps are compiled HERE, not on the server.
+      #
+      # They used to be built over SSH, and the production box is a t3.micro
+      # with 1 GiB of RAM: `tsc` was killed by the OOM killer (exit 137) and
+      # the deploy failed with the API half-updated. Adding swap stopped the
+      # kill but left the admin panel's Vite build thrashing for 35+ minutes
+      # against a normal runtime of seconds. A 1 GiB box is not a reasonable
+      # place to run a compiler; it only needs to serve the result.
+      #
+      # `prisma generate` runs on both sides on purpose. It is needed here so
+      # `tsc` can typecheck against the generated client, and again on the
+      # server because the query engine it downloads is platform-specific —
+      # the runner's Linux binary is not necessarily the one that box wants.
+      # Only the TypeScript output travels, and that is plain JavaScript with
+      # no native parts, so it cannot disagree with the server's node_modules.
+      - name: Build the API
+        working-directory: apps/backend
+        run: |
+          npm ci
+          npx prisma generate
+          npm run build
+
+      - name: Build the admin panel
+        working-directory: apps/admin
+        env:
+          # Pins the Content Security Policy's img-src to the storage origin
+          # that serves signed profile pictures, which closes the one route an
+          # injected script would have to send a token out (see
+          # csp.config.ts). Set it to the STORAGE_PUBLIC_ENDPOINT the API
+          # signs with, e.g. "'self' data: https://s3.ap-south-2.amazonaws.com".
+          #
+          # Leaving the variable undefined is safe: Actions substitutes an
+          # EMPTY STRING for it, and the build treats empty as unset and falls
+          # back to allowing any https image. That fallback used `??` until
+          # 2026-10-27, which does not catch an empty string, so the deployed
+          # page carried `img-src ;` and every image on the site was blocked.
+          # `apps/admin/src/test/csp.test.ts` now holds that shut.
+          CSP_IMG_SRC: ${{ vars.CSP_IMG_SRC }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Prepare the SSH key
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy.pem
+          chmod 400 ~/.ssh/deploy.pem
+          # Pinning the host key matters: StrictHostKeyChecking=no would hand
+          # the deploy, and the key, to whatever happened to answer.
+          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      # The source is copied rather than pulled. The server holds no GitHub
+      # credentials, and giving a production box read access to the whole
+      # repository is a wider grant than a deploy needs. The mobile app is
+      # excluded because nothing on the server builds or serves it.
+      #
+      # `.env` is excluded for a different and more serious reason: it is
+      # gitignored, so it does not exist in this checkout, and `--delete`
+      # would therefore remove the production one — taking the database URL,
+      # JWT secrets and S3 credentials with it and leaving the API unable to
+      # start. Excluded paths are exempt from --delete, so the server's own
+      # configuration survives every deploy.
+      - name: Copy the working tree to the server
+        env:
+          HOST: ${{ secrets.EC2_HOST }}
+          USER_NAME: ${{ secrets.EC2_USER }}
+        run: |
+          rsync -az --delete \
+            --exclude '.git' --exclude 'node_modules' --exclude 'dist' \
+            --exclude 'apps/mobile' \
+            --exclude '.env' --exclude '.env.*' \
+            -e "ssh -i ~/.ssh/deploy.pem -o StrictHostKeyChecking=yes" \
+            ./ "$USER_NAME@$HOST:~/dendo-hrms/"
+
+      # Sent separately because the copy above excludes `dist` — which is what
+      # stops it deleting the running build before the new one has arrived.
+      # `--delete` here instead, so a file dropped from the source does not
+      # linger in the deployed output.
+      - name: Send the compiled output
+        env:
+          HOST: ${{ secrets.EC2_HOST }}
+          USER_NAME: ${{ secrets.EC2_USER }}
+        run: |
+          rsync -az --delete \
+            -e "ssh -i ~/.ssh/deploy.pem -o StrictHostKeyChecking=yes" \
+            apps/backend/dist/ "$USER_NAME@$HOST:~/dendo-hrms/apps/backend/dist/"
+          rsync -az --delete \
+            -e "ssh -i ~/.ssh/deploy.pem -o StrictHostKeyChecking=yes" \
+            apps/admin/dist/ "$USER_NAME@$HOST:~/dendo-hrms/apps/admin/dist/"
+
+      # No compiler runs here any more — dependencies, migrations, restart.
+      - name: Migrate and restart the API
+        env:
+          HOST: ${{ secrets.EC2_HOST }}
+          USER_NAME: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy.pem -o StrictHostKeyChecking=yes \
+            "$USER_NAME@$HOST" 'set -euo pipefail
+              cd ~/dendo-hrms/apps/backend
+              npm install
+              npx prisma generate
+              npx prisma migrate deploy
+              pm2 restart dendo-backend --update-env'
+
+      # The panel is static files; the server only moves them into place.
+      - name: Publish the admin panel
+        env:
+          HOST: ${{ secrets.EC2_HOST }}
+          USER_NAME: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy.pem -o StrictHostKeyChecking=yes \
+            "$USER_NAME@$HOST" 'set -euo pipefail
+              cd ~/dendo-hrms/apps/admin
+              # Kept so a bad release can be restored without another deploy.
+              sudo rsync -a --delete /var/www/html/ /var/www/html.previous/
+              sudo rsync -a --delete dist/ /var/www/html/'
+
+      # Fails the run when the deployed system does not actually answer, so a
+      # broken release shows as a red build rather than as silence.
+      - name: Verify the deployment
+        env:
+          SITE: ${{ secrets.DEPLOY_HEALTH_URL }}
+        run: |
+          sleep 5
+          health=$(curl -fsS --max-time 20 "$SITE/api/v1/health")
+          echo "health: $health"
+          echo "$health" | grep -q '"status":"ok"'
+          panel=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$SITE/")
+          echo "panel: $panel"
+          [ "$panel" = "200" ]

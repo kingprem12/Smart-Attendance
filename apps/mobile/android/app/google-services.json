@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "1060679550694",
+    "project_id": "hrms-dendo",
+    "storage_bucket": "hrms-dendo.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1060679550694:android:b5e4290748c05bbcd89d27",
+        "android_client_info": {
+          "package_name": "com.dendo.people"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDPjb6S48bV0UCibarVxTsYQmnAs9C-HhQ"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1060679550694:android:27ba87857701ca1fd89d27",
+        "android_client_info": {
+          "package_name": "com.dendopeople"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDPjb6S48bV0UCibarVxTsYQmnAs9C-HhQ"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
